@@ -283,10 +283,15 @@ fuzz variable mask:
       $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
       if (-not (Test-Path $au)) { New-Item -Path $au -Force > $null }
       Set-ItemProperty -Path $au -Name NoAutoUpdate -Value 1 -Type DWord
+      # Disable before stopping, so nothing can start the service again in between.
       foreach ($name in 'wuauserv', 'UsoSvc') {
         try {
-          Stop-Service -Name $name -Force -ErrorAction Stop
           Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
+        } catch {
+          Write-Host "Could not disable ${name}: $($_.Exception.Message)"
+        }
+        try {
+          Stop-Service -Name $name -Force -ErrorAction Stop
         } catch {
           Write-Host "Could not stop ${name}: $($_.Exception.Message)"
         }
