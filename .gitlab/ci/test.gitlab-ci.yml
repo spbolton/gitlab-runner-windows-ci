@@ -273,6 +273,24 @@ fuzz variable mask:
   stage: test
   parallel: 6
   before_script:
+    - |
+      # Each job runs on a new VM, so it has no use for updates, but Windows Update can still restart
+      # the VM in the middle of the job: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39596.
+      # Record the boot time, so after_script can tell whether the host restarted, then stop Windows
+      # Update from installing or restarting for the rest of the job.
+      (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') |
+        Set-Content -Path (Join-Path $env:TEMP "job-$env:CI_JOB_ID-boot.txt")
+      $au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+      if (-not (Test-Path $au)) { New-Item -Path $au -Force > $null }
+      Set-ItemProperty -Path $au -Name NoAutoUpdate -Value 1 -Type DWord
+      foreach ($name in 'wuauserv', 'UsoSvc') {
+        try {
+          Stop-Service -Name $name -Force -ErrorAction Stop
+          Set-Service -Name $name -StartupType Disabled -ErrorAction Stop
+        } catch {
+          Write-Host "Could not stop ${name}: $($_.Exception.Message)"
+        }
+      }
     - !reference [.go-cache-windows, before_script]
     - start-service docker
     - |
@@ -317,12 +335,24 @@ fuzz variable mask:
         $failed | Select-Object -First 50 | ForEach-Object { Write-Host "FAILED $_" }
         $os = Get-CimInstance Win32_OperatingSystem
         Write-Host ("Memory MB: free {0} of {1}. Last boot: {2}" -f [math]::Round($os.FreePhysicalMemory / 1KB), [math]::Round($os.TotalVisibleMemorySize / 1KB), $os.LastBootUpTime)
-        if ($env:CI_JOB_STARTED_AT) {
-          $jobAge = (Get-Date).ToUniversalTime() - [datetime]::Parse($env:CI_JOB_STARTED_AT, [cultureinfo]::InvariantCulture).ToUniversalTime()
-          if (((Get-Date) - $os.LastBootUpTime) -lt $jobAge) {
-            Write-Host "The host restarted during this job. The data below describes the host after the restart."
+        # The VM boots after the job is created, so compare with the boot time before_script recorded,
+        # not with CI_JOB_STARTED_AT.
+        $bootFile = Join-Path $env:TEMP "job-$env:CI_JOB_ID-boot.txt"
+        if (Test-Path $bootFile) {
+          $bootAtStart = [datetime]::Parse((Get-Content $bootFile), [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+          if (($os.LastBootUpTime.ToUniversalTime() - $bootAtStart).TotalMinutes -gt 1) {
+            Write-Host ("The host restarted during this job: it booted at {0:u} and again at {1:u}. The data below describes the host after the restart." -f $bootAtStart, $os.LastBootUpTime.ToUniversalTime())
+            $updateRestart = Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 1074; StartTime = $bootAtStart.ToLocalTime()} -ErrorAction SilentlyContinue |
+              Where-Object { $_.Message -match '0x80020010' } | Select-Object -First 1
+            if ($updateRestart) {
+              Write-Host ("Windows Update restarted the host at {0:u}: https://gitlab.com/gitlab-org/gitlab-runner/-/issues/39596" -f $updateRestart.TimeCreated.ToUniversalTime())
+            }
           }
+        } else {
+          Write-Host "before_script did not record the boot time, so a restart during this job can't be detected."
         }
+        Write-Host ("Windows Update: NoAutoUpdate={0}" -f (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue).NoAutoUpdate)
+        Get-Service -Name wuauserv, UsoSvc -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType | Out-String | Write-Host
         $showEvent = {
           $text = ($_.Message -replace '\s+', ' ')
           "{0:u} {1} id={2} {3}" -f $_.TimeCreated, $_.ProviderName, $_.Id, $text.Substring(0, [math]::Min(600, $text.Length))
