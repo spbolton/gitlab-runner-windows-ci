@@ -1,0 +1,59 @@
+name: windows-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit of gitlab-runner to test
+        required: true
+      packages:
+        description: Go packages, space-separated
+        default: ./helpers/process/...
+      run:
+        description: go test -run pattern (empty runs every test)
+        default: ""
+      tags:
+        description: Build tags, for example integration
+        default: ""
+      count:
+        description: go test -count, to repeat flaky tests
+        default: "1"
+      images:
+        description: Runner images, as a JSON list
+        default: '["windows-2022", "windows-2025"]'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.image }} ${{ inputs.ref }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go test
+        shell: pwsh
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          RUN: ${{ inputs.run }}
+          TAGS: ${{ inputs.tags }}
+          COUNT: ${{ inputs.count }}
+        run: |
+          go version
+          $goArgs = @('test', '-v', '-count', $env:COUNT, '-timeout', '45m')
+          if ($env:TAGS) { $goArgs += "-tags=$env:TAGS" }
+          if ($env:RUN) { $goArgs += @('-run', $env:RUN) }
+          $goArgs += $env:PACKAGES -split '\s+'
+          Write-Host "go $($goArgs -join ' ')"
+          go @goArgs
+          exit $LASTEXITCODE
