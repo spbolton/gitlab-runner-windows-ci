@@ -1,0 +1,44 @@
+name: windows-script
+
+# Runs PowerShell scripts from a branch in Windows PowerShell 5.1, one after another in separate sessions,
+# like a GitLab job's before_script and after_script.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch that holds the scripts
+        required: true
+      scripts:
+        description: Script paths in that branch, space-separated, run in order
+        required: true
+      images:
+        description: Runner images, as a JSON list
+        default: '["windows-2022", "windows-2025"]'
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    name: ${{ matrix.image }} ${{ inputs.ref }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(inputs.images) }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: run scripts
+        shell: pwsh
+        env:
+          SCRIPTS: ${{ inputs.scripts }}
+          CI_JOB_ID: ${{ github.run_id }}
+        run: |
+          foreach ($script in $env:SCRIPTS -split '\s+') {
+            Write-Host "===== $script"
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+            if ($LASTEXITCODE -ne 0) { Write-Host "exit code $LASTEXITCODE"; exit $LASTEXITCODE }
+          }
