@@ -8,10 +8,10 @@ branch=${1:?branch}; packages=${2:-./helpers/process/...}; tags=${3:-}; pattern=
 
 git -C "$clone" remote get-url github >/dev/null 2>&1 || git -C "$clone" remote add github "git@github.com:$repo.git"
 git -C "$clone" push -f -q github "refs/heads/$branch:refs/heads/$branch"
-before=$(gh run list -R "$repo" -w windows-test.yml -L 1 --json databaseId -q '.[0].databaseId // 0')
-gh workflow run windows-test.yml -R "$repo" -f ref="$branch" -f packages="$packages" -f tags="$tags" -f run="$pattern" -f count="$count"
+before=$(gh run list -R "$repo" -w windows.yml -L 1 --json databaseId -q '.[0].databaseId // 0')
+gh workflow run windows.yml -R "$repo" -f ref="$branch" -f packages="$packages" -f tags="$tags" -f run="$pattern" -f count="$count"
 for _ in $(seq 30); do
-  id=$(gh run list -R "$repo" -w windows-test.yml -L 1 --json databaseId -q '.[0].databaseId // 0')
+  id=$(gh run list -R "$repo" -w windows.yml -L 1 --json databaseId -q '.[0].databaseId // 0')
   [ "$id" != "$before" ] && break
   sleep 2
 done
