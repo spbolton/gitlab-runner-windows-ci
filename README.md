@@ -13,3 +13,5 @@ Start a run from the Actions tab, or:
 gh workflow run windows-test.yml -R spbolton/gitlab-runner-windows-ci \
   -f ref=<branch> -f packages=./helpers/process/... -f tags=integration -f run='TestKiller'
 ```
+
+Unit tests (`//go:build !integration`) and integration tests (`-f tags=integration`) need separate runs.
