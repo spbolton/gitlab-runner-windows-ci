@@ -1,0 +1,51 @@
+# Runs gitlab-runner Go tests, or PowerShell scripts, on a GitLab.com hosted Windows runner.
+# The project's CI/CD configuration path points here, so pushed gitlab-runner branches don't run
+# their own .gitlab-ci.yml. Pipelines run only when started through the API or the web UI.
+#
+# Variables:
+#   MODE      test (default) or script
+#   PACKAGES  Go packages, space-separated (test)
+#   RUN       go test -run pattern (test)
+#   TAGS      build tags, for example integration (test)
+#   COUNT     go test -count (test)
+#   SCRIPTS   script paths in the branch, space-separated, run in order in Windows PowerShell 5.1 (script)
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "trigger"
+
+variables:
+  MODE: test
+  PACKAGES: ./helpers/process/...
+  RUN: ""
+  TAGS: ""
+  COUNT: "1"
+  SCRIPTS: ""
+  GIT_DEPTH: "1"
+  # Download the Go version go.mod asks for if the image's Go is older.
+  GOTOOLCHAIN: auto
+
+windows-2022:
+  tags: [saas-windows-medium-amd64]
+  timeout: 2h
+  script:
+    - |
+      $os = Get-CimInstance Win32_OperatingSystem
+      Write-Host ("{0} {1}; PowerShell {2}; host {3}" -f $os.Caption, $os.BuildNumber, $PSVersionTable.PSVersion, $env:COMPUTERNAME)
+    - |
+      if ($env:MODE -eq 'script') {
+        foreach ($script in $env:SCRIPTS -split '\s+') {
+          Write-Host "===== $script"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+          if ($LASTEXITCODE -ne 0) { Write-Host "exit code $LASTEXITCODE"; exit $LASTEXITCODE }
+        }
+        exit 0
+      }
+      go version
+      $goArgs = @('test', '-v', '-count', $env:COUNT, '-timeout', '100m')
+      if ($env:TAGS) { $goArgs += "-tags=$env:TAGS" }
+      if ($env:RUN) { $goArgs += @('-run', $env:RUN) }
+      $goArgs += $env:PACKAGES -split '\s+'
+      Write-Host "go $($goArgs -join ' ')"
+      go @goArgs
+      exit $LASTEXITCODE
