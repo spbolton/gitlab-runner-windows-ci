@@ -152,6 +152,14 @@ Section
   Pop $0
 !endif
 SectionEnd
+Section "Uninstall"
+  Delete "$INSTDIR\myapp.exe"
+  Delete "$INSTDIR\javaw.exe"
+  Delete "$INSTDIR\helper.exe"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyApp40234"
+SectionEnd
 '@).Replace('@APP@', "$Work\app.exe")
 $installers = @{}
 foreach ($kind in 'plain', 'exec', 'nsexec') {
