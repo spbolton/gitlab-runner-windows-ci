@@ -37,7 +37,7 @@ func (c *osCmd) Start() error {
 	setProcessGroup(c.internal)
 
 	if c.options.UseWindowsJobObject {
-		jobObj, err := CreateJobObject()
+		jobObj, err := createJobObject(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
 		if err != nil {
 			return fmt.Errorf("starting OS command: %w", err)
 		}
@@ -130,7 +130,19 @@ func setProcessGroup(c *exec.Cmd) {
 	}
 }
 
+// CreateJobObject creates the runner-wide job. It allows breakaway, so a
+// program that deliberately leaves the job with CREATE_BREAKAWAY_FROM_JOB
+// can outlive the runner.
 func CreateJobObject() (windows.Handle, error) {
+	return createJobObject(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+		windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK) // Allow subprocesses to explicitly avoid termination using CREATE_BREAKAWAY_FROM_JOB
+}
+
+// createJobObject creates a job that kills its processes when closed, with
+// the given limits. The per-command job does not allow breakaway, so that
+// closing it ends every process the job started, including those started
+// from Git Bash, whose runtime breaks away whenever the job allows it.
+func createJobObject(limits uint32) (windows.Handle, error) {
 	jobObj, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("creating job object: %w", err)
@@ -138,8 +150,7 @@ func CreateJobObject() (windows.Handle, error) {
 
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
 		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
-			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-				windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK, // Allow subprocesses to explicitly avoid termination using CREATE_BREAKAWAY_FROM_JOB
+			LimitFlags: limits,
 		},
 	}
 
