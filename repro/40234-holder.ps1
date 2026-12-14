@@ -27,7 +27,12 @@ param(
     [Parameter(Mandatory)] [string] $Work,
     [Parameter(Mandatory)] [string] $Nsis,
     # Job-membership follow-up: fewer cases, pre only, probes at each level.
-    [switch] $JobProbe
+    [switch] $JobProbe,
+    # Installer-free cases, repeated, on pre, post and post without
+    # JOB_OBJECT_LIMIT_BREAKAWAY_OK (-NoBreakExe).
+    [switch] $Generic,
+    [string] $NoBreakExe,
+    [int] $Repeat = 5
 )
 $ErrorActionPreference = 'Continue'
 $diagAfter = 20
@@ -84,6 +89,13 @@ function PipeHandles([string] $label, [int] $targetPid) {
     $lines = @(& $handleExe -accepteula -nobanner -a -p $targetPid 2>&1 | Select-String -Pattern 'NamedPipe')
     Log ('PIPES {0} pid={1} count={2}' -f $label, $targetPid, $lines.Count)
     $lines | Select-Object -First 12 | ForEach-Object { Log "    $($_.Line.Trim())" }
+}
+
+function JobHandles([string] $label, [int] $targetPid) {
+    if (-not $handleExe) { return }
+    $lines = @(& $handleExe -accepteula -nobanner -a -p $targetPid 2>&1 | Select-String -Pattern ': Job ')
+    Log ('JOBHANDLES {0} pid={1} count={2}' -f $label, $targetPid, $lines.Count)
+    $lines | Select-Object -First 6 | ForEach-Object { Log "    $($_.Line.Trim())" }
 }
 
 function GoBuild([string] $name, [string] $source, [string] $out) {
@@ -181,11 +193,13 @@ func runnerJobs(procs map[uint32]procInfo) (uint32, []syscall.Handle) {
 	self, _ := syscall.GetCurrentProcess()
 	var jobs []syscall.Handle
 	var buf [64]byte
+	dups := 0
 	for v := uintptr(4); v < 0x10000; v += 4 {
 		var d syscall.Handle
 		if syscall.DuplicateHandle(rp, syscall.Handle(v), self, &d, 0x4 /* JOB_OBJECT_QUERY */, false, 0) != nil {
 			continue
 		}
+		dups++
 		ok, _, _ := pQueryJob.Call(uintptr(d), 1 /* basic accounting */, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
 		if ok != 0 {
 			jobs = append(jobs, d)
@@ -193,14 +207,17 @@ func runnerJobs(procs map[uint32]procInfo) (uint32, []syscall.Handle) {
 			syscall.CloseHandle(d)
 		}
 	}
+	dupCount = dups
 	return rpid, jobs
 }
+
+var dupCount int
 
 func report(label string, toStdout bool) {
 	procs := snapshot()
 	rpid, jobs := runnerJobs(procs)
 	var b strings.Builder
-	fmt.Fprintf(&b, "PROBE %s label=%s runner=%d runner_jobs=%d chain:", time.Now().Format("15:04:05.000"), label, rpid, len(jobs))
+	fmt.Fprintf(&b, "PROBE %s label=%s runner=%d runner_dup_ok=%d runner_jobs=%d chain:", time.Now().Format("15:04:05.000"), label, rpid, dupCount, len(jobs))
 	pid := uint32(os.Getpid())
 	for i := 0; i < 10 && pid != 0; i++ {
 		p, ok := procs[pid]
@@ -270,6 +287,7 @@ func main() {
 $probeDir = 'C:\holder-probe'
 New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 Copy-Item -Force "$Work\app.exe" "$probeDir\probe.exe"
+Copy-Item -Force "$Work\app.exe" "$probeDir\holder.exe"
 $nsi = Join-Path $Work 'myapp.nsi'
 Set-Content -Path $nsi -Encoding ascii -Value (@'
 Unicode true
@@ -461,6 +479,7 @@ function StartRunner([string] $exe, [string] $variant) {
     }
     Log ('RUNNER variant={0} runner_pid={1} parent_pid={2} task_host_pid={3} session={4} in_any_job={5}' -f $variant, $rp.ProcessId, $rp.ParentProcessId, $th.ProcessId, $rp.SessionId, [JobProbe]::InAnyJob([int]$rp.ProcessId))
     PipeHandles 'runner-idle' ([int]$rp.ProcessId)
+    JobHandles 'runner-idle' ([int]$rp.ProcessId)
     return $true
 }
 
@@ -529,7 +548,17 @@ $cases = @(
     @{ name = 'earlier-cmd-start-nsexec-helper'; installer = 'nsexec'; extra = $launchCmdStart }
 )
 
-$infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'conhost.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'gitlab-runner.exe', 'taskhostw.exe', 'sppsvc.exe', 'TiWorker.exe', 'TrustedInstaller.exe', 'WerFault.exe', 'msiexec.exe', 'Runner.Worker.exe', 'Runner.Listener.exe', 'node.exe')
+$holderWin = 'C:\holder-probe\holder.exe'
+$genericCases = @(
+    @{ name = 'g-control-native-sync'; lines = @('cmd //c "C:\holder-probe\holder.exe 1"') },
+    @{ name = 'g-cmd-start'; lines = @('cmd //c start "" "C:\holder-probe\holder.exe" 60') },
+    @{ name = 'g-cmd-start-b-nul'; lines = @('cmd //c "start /b C:\holder-probe\holder.exe 60 >NUL 2>&1"') },
+    @{ name = 'g-bash-bg-native-devnull'; lines = @('/c/holder-probe/holder.exe 60 >/dev/null 2>&1 &') },
+    @{ name = 'g-start-process'; lines = @('powershell.exe -NoProfile -Command "Start-Process -FilePath C:\holder-probe\holder.exe -ArgumentList 60"') },
+    @{ name = 'g-msys-sleep-bg'; lines = @('sleep 60 &') }
+)
+
+$infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'conhost.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'gitlab-runner.exe', 'taskhostw.exe', 'sppsvc.exe', 'TiWorker.exe', 'TrustedInstaller.exe', 'WerFault.exe', 'msiexec.exe', 'Runner.Worker.exe', 'Runner.Listener.exe', 'node.exe', 'firefox.exe', 'crashhelper.exe', 'default-browser-agent.exe', 'MoUsoCoreWorker.exe', 'msedge.exe', 'CompatTelRunner.exe', 'WmiApSrv.exe', 'SearchProtocolHost.exe', 'SearchFilterHost.exe', 'backgroundTaskHost.exe', 'RuntimeBroker.exe')
 
 function Candidates($since) {
     $th = TaskHostProc
@@ -545,7 +574,7 @@ function Candidates($since) {
 function Diagnose([string] $case, [string] $variant, $since, [string] $finalFile) {
     $rp = RunnerProc
     Log ('DIAG case={0} variant={1} runner_pid={2}: no final job update {3}s after the script ended' -f $case, $variant, $rp.ProcessId, $diagAfter)
-    if ($rp) { PipeHandles 'runner' ([int]$rp.ProcessId) }
+    if ($rp) { PipeHandles 'runner' ([int]$rp.ProcessId); JobHandles 'runner-during-case' ([int]$rp.ProcessId) }
     $all = @(Get-CimInstance Win32_Process)
     $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p }
     $shells = @($all | Where-Object { @('bash.exe', 'sh.exe', 'cmd.exe', 'powershell.exe') -contains $_.Name -and $_.CreationDate -gt $since })
@@ -578,12 +607,17 @@ function RunCase([string] $variant, $def) {
     $script:jobSeq++
     $id = 4023500 + $script:jobSeq
     $case = $def.name
-    $setup = $setupTemplate.Replace('@INSTALLER@', $installers[$def.installer]).Trim()
-    $scriptItems = @($setup)
-    if ($JobProbe) { $scriptItems += $probeItems }
-    $scriptItems += @('./${SCRIPTS_DIR}/before_script.sh', $reporterScript)
+    if ($def.lines) {
+        $scriptItems = @('/c/holder-probe/probe.exe bash-script-start') + $def.lines
+    } else {
+        $setup = $setupTemplate.Replace('@INSTALLER@', $installers[$def.installer]).Trim()
+        $scriptItems = @($setup)
+        if ($JobProbe) { $scriptItems += $probeItems }
+        $scriptItems += @('./${SCRIPTS_DIR}/before_script.sh', $reporterScript)
+    }
     Remove-Item -Force "$probeDir\probe.log" -ErrorAction SilentlyContinue
     if ($def.extra) { $scriptItems += $def.extra }
+    $scriptStart = Get-Date
     $scriptItems += 'echo "PARENT_EXITING"'
     $job = @{
         id = $id; token = "mock-job-$id"; allow_git_fetch = $true
@@ -650,21 +684,37 @@ function RunCase([string] $variant, $def) {
     if (Test-Path "$probeDir\probe.log") { Get-Content "$probeDir\probe.log" | ForEach-Object { Log "  $_" } }
     $stateText = ''; $exitCode = ''
     if (Test-Path $finalFile) { try { $r = Get-Content $finalFile -Raw | ConvertFrom-Json; $stateText = $r.state; $exitCode = $r.exit_code } catch {} }
-    Log ('RESULT variant={0} case={1} hung_{2}s={3} unblocked_by={4} end_to_final_s={5} state={6} exit_code={7} leftover={8}' -f $variant, $case, $diagAfter, $hung, $holder, $endToFinal, $stateText, $exitCode, $left.Count)
+    $leftNames = ($left | ForEach-Object { $_.Name } | Sort-Object -Unique) -join '+'
+    Log ('RESULT variant={0} case={1} hung_{2}s={3} unblocked_by={4} end_to_final_s={5} state={6} exit_code={7} leftover={8} leftover_names={9}' -f $variant, $case, $diagAfter, $hung, $holder, $endToFinal, $stateText, $exitCode, $left.Count, $leftNames)
     if ($restart) { Log 'restarting runner after unresolved case'; $null = StartRunner $script:currentExe $variant }
-    return [pscustomobject]@{ variant = $variant; case = $case; hung = $hung; unblocked_by = $holder; end_to_final_s = $endToFinal; state = $stateText; exit_code = $exitCode; leftover = $left.Count }
+    return [pscustomobject]@{ variant = $variant; case = $case; hung = $hung; unblocked_by = $holder; end_to_final_s = $endToFinal; state = $stateText; exit_code = $exitCode; leftover = $left.Count; leftover_names = $leftNames }
 }
 
 $variants = @(@{ name = 'pre'; exe = $PreExe }, @{ name = 'post'; exe = $PostExe })
+$reps = 1
 if ($JobProbe) {
     $cases = @($cases | Where-Object { @('minimal-plain', 'minimal-nsis-exec', 'minimal-nsis-nsexec-helper', 'earlier-cmd-start') -contains $_.name })
     $variants = @($variants[0])
+}
+if ($Generic) {
+    $cases = $genericCases
+    $reps = $Repeat
+    if ($NoBreakExe) { $variants += @{ name = 'post-nobreakaway'; exe = $NoBreakExe } }
 }
 $results = @()
 foreach ($v in $variants) {
     $script:currentExe = $v.exe
     if (-not (StartRunner $v.exe $v.name)) { continue }
-    foreach ($def in $cases) { $results += RunCase $v.name $def }
+    foreach ($def in $cases) {
+        for ($i = 1; $i -le $reps; $i++) { $results += RunCase $v.name $def }
+    }
+}
+Log 'AGGREGATE (per variant and case)'
+$results | Group-Object variant, case | ForEach-Object {
+    $g = $_.Group
+    $ends = @($g | Where-Object { $_.end_to_final_s -ne '' } | ForEach-Object { [double]$_.end_to_final_s })
+    $maxEnd = if ($ends.Count) { ($ends | Measure-Object -Maximum).Maximum } else { '' }
+    Log ('AGG variant={0} case={1} runs={2} hung={3} unblocked_by={4} leftover_runs={5} leftover_names={6} max_end_to_final_s={7}' -f $g[0].variant, $g[0].case, $g.Count, @($g | Where-Object hung).Count, (($g.unblocked_by | Sort-Object -Unique) -join '+'), @($g | Where-Object { $_.leftover -gt 0 }).Count, (($g.leftover_names | Where-Object { $_ } | Sort-Object -Unique) -join '+'), $maxEnd)
 }
 StopRunner
 Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue

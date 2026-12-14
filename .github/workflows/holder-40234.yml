@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: full (all cases, pre and post) or jobprobe (job membership, pre only)
+        description: full (installer cases, pre and post), jobprobe (job membership, pre only) or generic (installer-free cases x5, pre, post and post without breakaway)
         default: full
 
 permissions:
@@ -23,7 +23,7 @@ jobs:
   holder:
     name: Pipe holder (windows-2022)
     runs-on: windows-2022
-    timeout-minutes: 75
+    timeout-minutes: 150
     env:
       GOTOOLCHAIN: local
       CGO_ENABLED: "0"
@@ -62,6 +62,17 @@ jobs:
           Push-Location runner-src
           go build -trimpath -o ..\bin\gitlab-runner-post.exe .
           if ($LASTEXITCODE -ne 0) { throw 'post build failed' }
+          # post without JOB_OBJECT_LIMIT_BREAKAWAY_OK, to test whether
+          # msys2's CREATE_BREAKAWAY_FROM_JOB is what lets holders escape.
+          $f = 'helpers\process\job_windows.go'
+          $src = Get-Content $f -Raw
+          $patched = [regex]::Replace($src, '\|\s*\r?\n\s*windows\.JOB_OBJECT_LIMIT_BREAKAWAY_OK,', ',')
+          if ($patched -eq $src) { throw 'breakaway patch did not apply' }
+          Set-Content -Path $f -Value $patched -NoNewline
+          Select-String -Path $f -Pattern 'LimitFlags' -Context 0,2 | ForEach-Object { Write-Host $_ }
+          go build -trimpath -o ..\bin\gitlab-runner-nobreak.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'nobreak build failed' }
+          git checkout -- $f
           git checkout --detach a792f0a3c
           go build -trimpath -o ..\bin\gitlab-runner-pre.exe .
           if ($LASTEXITCODE -ne 0) { throw 'pre build failed' }
@@ -83,9 +94,9 @@ jobs:
 
       - name: Run holder cases
         shell: pwsh
-        timeout-minutes: 40
+        timeout-minutes: 120
         run: |
-          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) 2>&1 | Tee-Object -FilePath holder.log
+          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) @(if ('${{ inputs.mode }}' -eq 'generic') { '-Generic'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) 2>&1 | Tee-Object -FilePath holder.log
           exit $LASTEXITCODE
 
       - name: Summary
@@ -95,7 +106,7 @@ jobs:
           if (Test-Path holder.log) {
             '## #40234 pipe holder' | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
-            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER|RUNNER|TASK action|CASE_TIMEOUT|PROBE' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
+            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER|RUNNER|TASK action|CASE_TIMEOUT|PROBE|AGG|JOBHANDLES' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
           }
 
