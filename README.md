@@ -13,7 +13,7 @@ not included here. MIT licence (see `LICENSE`).
   `repro/40234-holder.ps1` and `.github/workflows/holder-40234.yml` reproduce the hang with the reporter's setup (runner
   started by a scheduled task, bash shell, `FF_USE_WINDOWS_JOB_OBJECT`), compare unpatched `main` with
   [!8187](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8187), find which process holds the job's output
-  pipe, and record which processes are in a job object. Modes: `full`, `jobprobe`, `generic`. Run logs expire after
+  pipe, and record which processes are in a job object. Modes: `full` (installer cases), `jobprobe` (job membership), `generic` (installer-free cases, five runs each, including a build without `JOB_OBJECT_LIMIT_BREAKAWAY_OK`) and `ping` (built-in commands only). Follow-up issue: [gitlab-runner#40895](https://gitlab.com/gitlab-org/gitlab-runner/-/work_items/40895). Run logs expire after
   GitHub's retention period; the results are recorded in the GitLab issues.
 
 ## Running tests
