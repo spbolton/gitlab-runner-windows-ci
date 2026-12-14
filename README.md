@@ -1,5 +1,23 @@
 # gitlab-runner Windows test runs
 
+A personal test harness by Stephen Bolton for community contributions to
+[gitlab-runner](https://gitlab.com/gitlab-org/gitlab-runner). It is not part of the gitlab-runner project and is not
+maintained or endorsed by GitLab. It is kept as a record of that work and is not actively maintained.
+
+It contains only the scripts and workflows in this repository; gitlab-runner's own source is cloned at run time and is
+not included here. MIT licence (see `LICENSE`).
+
+## Investigations
+
+- **gitlab-runner#40234** (Windows shell executor hangs after the script exits):
+  `repro/40234-holder.ps1` and `.github/workflows/holder-40234.yml` reproduce the hang with the reporter's setup (runner
+  started by a scheduled task, bash shell, `FF_USE_WINDOWS_JOB_OBJECT`), compare unpatched `main` with
+  [!8187](https://gitlab.com/gitlab-org/gitlab-runner/-/merge_requests/8187), find which process holds the job's output
+  pipe, and record which processes are in a job object. Modes: `full`, `jobprobe`, `generic`. Run logs expire after
+  GitHub's retention period; the results are recorded in the GitLab issues.
+
+## Running tests
+
 Runs selected [gitlab-runner](https://gitlab.com/gitlab-org/gitlab-runner) Go tests, or PowerShell checks, on Windows, to
 check Windows changes before they go to a merge request. Fork pipelines on GitLab don't run the Windows jobs. It doesn't
 replace the project's own Windows CI.
