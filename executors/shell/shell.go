@@ -112,7 +112,7 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		if errors.Is(waitErr, exec.ErrWaitDelay) {
 			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
 			if waitErr == nil {
-				s.BuildLogger.Warningln("WARNING: a descendant process held the output pipes open after the process exited; continuing")
+				s.BuildLogger.Warningln("a descendant process held the output pipes open after the process exited; continuing")
 			}
 		}
 		var exitErr *exec.ExitError

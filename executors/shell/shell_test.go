@@ -162,6 +162,11 @@ func TestExecutor_Run(t *testing.T) {
 
 				err := executor.Run(cmd)
 				assert.ErrorIs(t, err, tt.expectedErr)
+				if expectedBuildErr, ok := tt.expectedErr.(*common.BuildError); ok {
+					var buildErr *common.BuildError
+					require.ErrorAs(t, err, &buildErr)
+					assert.Equal(t, expectedBuildErr.ExitCode, buildErr.ExitCode)
+				}
 			})
 		})
 	}
