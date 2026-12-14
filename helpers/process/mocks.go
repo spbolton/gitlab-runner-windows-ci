@@ -100,7 +100,6 @@ func (_mock *MockCommander) ProcessState() *os.ProcessState {
 			r0 = ret.Get(0).(*os.ProcessState)
 		}
 	}
-
 	return r0
 }
 
@@ -110,7 +109,6 @@ type MockCommander_ProcessState_Call struct {
 }
 
 // ProcessState is a helper method to define mock.On call
-//   - None
 func (_e *MockCommander_Expecter) ProcessState() *MockCommander_ProcessState_Call {
 	return &MockCommander_ProcessState_Call{Call: _e.mock.On("ProcessState")}
 }
@@ -122,8 +120,8 @@ func (_c *MockCommander_ProcessState_Call) Run(run func()) *MockCommander_Proces
 	return _c
 }
 
-func (_c *MockCommander_ProcessState_Call) Return(_a0 *os.ProcessState) *MockCommander_ProcessState_Call {
-	_c.Call.Return(_a0)
+func (_c *MockCommander_ProcessState_Call) Return(processState *os.ProcessState) *MockCommander_ProcessState_Call {
+	_c.Call.Return(processState)
 	return _c
 }
 
