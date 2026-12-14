@@ -5,7 +5,12 @@ name: holder-40234
 # repro/40234-holder.ps1. pre = upstream main before !8187 (a792f0a3),
 # post = !8187 head (f1db2f33).
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: full (all cases, pre and post) or jobprobe (job membership, pre only)
+        default: full
 
 permissions:
   contents: read
@@ -80,7 +85,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 40
         run: |
-          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" 2>&1 | Tee-Object -FilePath holder.log
+          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) 2>&1 | Tee-Object -FilePath holder.log
           exit $LASTEXITCODE
 
       - name: Summary
@@ -90,7 +95,7 @@ jobs:
           if (Test-Path holder.log) {
             '## #40234 pipe holder' | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
-            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER|RUNNER|TASK action|CASE_TIMEOUT' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
+            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER|RUNNER|TASK action|CASE_TIMEOUT|PROBE' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
           }
 

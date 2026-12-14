@@ -25,7 +25,9 @@ param(
     [Parameter(Mandatory)] [string] $PreExe,
     [Parameter(Mandatory)] [string] $PostExe,
     [Parameter(Mandatory)] [string] $Work,
-    [Parameter(Mandatory)] [string] $Nsis
+    [Parameter(Mandatory)] [string] $Nsis,
+    # Job-membership follow-up: fewer cases, pre only, probes at each level.
+    [switch] $JobProbe
 )
 $ErrorActionPreference = 'Continue'
 $diagAfter = 20
@@ -101,22 +103,157 @@ function GoBuild([string] $name, [string] $source, [string] $out) {
 GoBuild 'app' @'
 package main
 
+// Stand-in application and job-membership probe.
+//
+// On start it records its ancestor chain up to gitlab-runner.exe and, for
+// each process, whether it is in any job object and whether it is in one of
+// the runner's own job objects (found by duplicating the runner's job
+// handles). As probe.exe it only does that. As myapp.exe it then starts
+// javaw.exe from its own directory and waits for it (like a launch4j
+// launcher); under any other name it sleeps for the given seconds.
+
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
+var (
+	k32             = syscall.NewLazyDLL("kernel32.dll")
+	pIsProcessInJob = k32.NewProc("IsProcessInJob")
+	pQueryJob       = k32.NewProc("QueryInformationJobObject")
+)
+
+type procInfo struct {
+	pid, ppid uint32
+	name      string
+}
+
+func snapshot() map[uint32]procInfo {
+	m := map[uint32]procInfo{}
+	h, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return m
+	}
+	defer syscall.CloseHandle(h)
+	var e syscall.ProcessEntry32
+	e.Size = uint32(unsafe.Sizeof(e))
+	for err = syscall.Process32First(h, &e); err == nil; err = syscall.Process32Next(h, &e) {
+		m[e.ProcessID] = procInfo{e.ProcessID, e.ParentProcessID, syscall.UTF16ToString(e.ExeFile[:])}
+	}
+	return m
+}
+
+func inJob(proc, job syscall.Handle) string {
+	var r int32
+	ok, _, _ := pIsProcessInJob.Call(uintptr(proc), uintptr(job), uintptr(unsafe.Pointer(&r)))
+	if ok == 0 {
+		return "?"
+	}
+	if r != 0 {
+		return "yes"
+	}
+	return "no"
+}
+
+// runnerJobs duplicates every job-object handle the runner holds.
+func runnerJobs(procs map[uint32]procInfo) (uint32, []syscall.Handle) {
+	var rpid uint32
+	for _, p := range procs {
+		if strings.EqualFold(p.name, "gitlab-runner.exe") {
+			rpid = p.pid
+		}
+	}
+	if rpid == 0 {
+		return 0, nil
+	}
+	rp, err := syscall.OpenProcess(0x40 /* PROCESS_DUP_HANDLE */, false, rpid)
+	if err != nil {
+		return rpid, nil
+	}
+	defer syscall.CloseHandle(rp)
+	self, _ := syscall.GetCurrentProcess()
+	var jobs []syscall.Handle
+	var buf [64]byte
+	for v := uintptr(4); v < 0x10000; v += 4 {
+		var d syscall.Handle
+		if syscall.DuplicateHandle(rp, syscall.Handle(v), self, &d, 0x4 /* JOB_OBJECT_QUERY */, false, 0) != nil {
+			continue
+		}
+		ok, _, _ := pQueryJob.Call(uintptr(d), 1 /* basic accounting */, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+		if ok != 0 {
+			jobs = append(jobs, d)
+		} else {
+			syscall.CloseHandle(d)
+		}
+	}
+	return rpid, jobs
+}
+
+func report(label string, toStdout bool) {
+	procs := snapshot()
+	rpid, jobs := runnerJobs(procs)
+	var b strings.Builder
+	fmt.Fprintf(&b, "PROBE %s label=%s runner=%d runner_jobs=%d chain:", time.Now().Format("15:04:05.000"), label, rpid, len(jobs))
+	pid := uint32(os.Getpid())
+	for i := 0; i < 10 && pid != 0; i++ {
+		p, ok := procs[pid]
+		if !ok {
+			fmt.Fprintf(&b, " [pid %d gone]", pid)
+			break
+		}
+		anyJob, runnerJob := "?", "?"
+		if h, err := syscall.OpenProcess(0x1000, false, pid); err == nil {
+			anyJob = inJob(h, 0)
+			if len(jobs) > 0 {
+				runnerJob = "no"
+				for _, j := range jobs {
+					if inJob(h, j) == "yes" {
+						runnerJob = "yes"
+					}
+				}
+			}
+			syscall.CloseHandle(h)
+		}
+		fmt.Fprintf(&b, " [%s:%d any_job=%s runner_job=%s]", p.name, pid, anyJob, runnerJob)
+		if pid == rpid {
+			break
+		}
+		pid = p.ppid
+	}
+	line := b.String()
+	if toStdout {
+		fmt.Println(line)
+	}
+	if f, err := os.OpenFile(`C:\holder-probe\probe.log`, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+		f.WriteString(line + "\n")
+		f.Close()
+	}
+}
+
 func main() {
+	self, _ := os.Executable()
+	base := strings.ToLower(filepath.Base(self))
+	if base == "probe.exe" {
+		label := "probe"
+		if len(os.Args) > 1 {
+			label = os.Args[1]
+		}
+		report(label, true)
+		return
+	}
+	report(base, false)
 	n := 60
 	if len(os.Args) > 1 {
 		n, _ = strconv.Atoi(os.Args[1])
 	}
-	self, _ := os.Executable()
-	if strings.EqualFold(filepath.Base(self), "myapp.exe") {
+	if base == "myapp.exe" {
 		c := exec.Command(filepath.Join(filepath.Dir(self), "javaw.exe"), strconv.Itoa(n))
 		c.Stdout, c.Stderr = os.Stdout, os.Stderr
 		if c.Start() == nil {
@@ -130,6 +267,9 @@ func main() {
 
 # NSIS installers: plain; Exec of the app at the end; nsExec starting a
 # helper. Installs to C:\Program Files\MyApp 26 like the reporter's job.
+$probeDir = 'C:\holder-probe'
+New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+Copy-Item -Force "$Work\app.exe" "$probeDir\probe.exe"
 $nsi = Join-Path $Work 'myapp.nsi'
 Set-Content -Path $nsi -Encoding ascii -Value (@'
 Unicode true
@@ -142,6 +282,8 @@ Section
   File /oname=myapp.exe "@APP@"
   File /oname=javaw.exe "@APP@"
   File /oname=helper.exe "@APP@"
+  File /oname=probe.exe "@APP@"
+  ExecWait '"$INSTDIR\probe.exe" inside-installer'
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyApp40234" "DisplayName" "MyApp"
 !ifdef LAUNCH_EXEC
@@ -156,6 +298,7 @@ Section "Uninstall"
   Delete "$INSTDIR\myapp.exe"
   Delete "$INSTDIR\javaw.exe"
   Delete "$INSTDIR\helper.exe"
+  Delete "$INSTDIR\probe.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyApp40234"
@@ -373,6 +516,10 @@ cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
 cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
 '@
 
+$probeItems = @(
+    '/c/holder-probe/probe.exe bash-script-start',
+    'cmd //c "C:\holder-probe\probe.exe via-cmd"'
+)
 $cases = @(
     @{ name = 'minimal-plain'; installer = 'plain'; extra = $null },
     @{ name = 'minimal-nsis-exec'; installer = 'exec'; extra = $null },
@@ -432,7 +579,10 @@ function RunCase([string] $variant, $def) {
     $id = 4023500 + $script:jobSeq
     $case = $def.name
     $setup = $setupTemplate.Replace('@INSTALLER@', $installers[$def.installer]).Trim()
-    $scriptItems = @($setup, './${SCRIPTS_DIR}/before_script.sh', $reporterScript)
+    $scriptItems = @($setup)
+    if ($JobProbe) { $scriptItems += $probeItems }
+    $scriptItems += @('./${SCRIPTS_DIR}/before_script.sh', $reporterScript)
+    Remove-Item -Force "$probeDir\probe.log" -ErrorAction SilentlyContinue
     if ($def.extra) { $scriptItems += $def.extra }
     $scriptItems += 'echo "PARENT_EXITING"'
     $job = @{
@@ -497,6 +647,7 @@ function RunCase([string] $variant, $def) {
     if (Test-Path $traceFile) {
         (Get-Content $traceFile -Raw) -split "`n" | Where-Object { $_ -match '===|before_script:|Installer did not|SUCCESS:|ERROR|WARNING|Job succeeded|Job failed|PARENT_EXITING|Fetching|Checking out' } | Select-Object -First 30 | ForEach-Object { Log ("  trace: " + ($_ -replace '\x1b\[[0-9;]*[mK]', '').Trim()) }
     }
+    if (Test-Path "$probeDir\probe.log") { Get-Content "$probeDir\probe.log" | ForEach-Object { Log "  $_" } }
     $stateText = ''; $exitCode = ''
     if (Test-Path $finalFile) { try { $r = Get-Content $finalFile -Raw | ConvertFrom-Json; $stateText = $r.state; $exitCode = $r.exit_code } catch {} }
     Log ('RESULT variant={0} case={1} hung_{2}s={3} unblocked_by={4} end_to_final_s={5} state={6} exit_code={7} leftover={8}' -f $variant, $case, $diagAfter, $hung, $holder, $endToFinal, $stateText, $exitCode, $left.Count)
@@ -504,8 +655,13 @@ function RunCase([string] $variant, $def) {
     return [pscustomobject]@{ variant = $variant; case = $case; hung = $hung; unblocked_by = $holder; end_to_final_s = $endToFinal; state = $stateText; exit_code = $exitCode; leftover = $left.Count }
 }
 
+$variants = @(@{ name = 'pre'; exe = $PreExe }, @{ name = 'post'; exe = $PostExe })
+if ($JobProbe) {
+    $cases = @($cases | Where-Object { @('minimal-plain', 'minimal-nsis-exec', 'minimal-nsis-nsexec-helper', 'earlier-cmd-start') -contains $_.name })
+    $variants = @($variants[0])
+}
 $results = @()
-foreach ($v in @(@{ name = 'pre'; exe = $PreExe }, @{ name = 'post'; exe = $PostExe })) {
+foreach ($v in $variants) {
     $script:currentExe = $v.exe
     if (-not (StartRunner $v.exe $v.name)) { continue }
     foreach ($def in $cases) { $results += RunCase $v.name $def }
