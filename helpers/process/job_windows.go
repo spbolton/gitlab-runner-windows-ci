@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -20,6 +21,16 @@ type osCmd struct {
 	// to ensure the job object is only closed one.
 	jobObject windows.Handle
 	once      sync.Once
+
+	// watcherDone is closed when the containment watcher goroutine returns.
+	// It is nil when no watcher was started. Prototype only: it lets tests
+	// observe watcher exit without polling.
+	watcherDone chan struct{}
+
+	// jobCloseCount counts executions of the sync.Once body in
+	// closeJobObject. Prototype only: it lets tests prove the job object
+	// is closed exactly once when the watcher, Wait and ForceKill race.
+	jobCloseCount atomic.Int32
 }
 
 func (c *osCmd) Start() error {
@@ -42,9 +53,72 @@ func (c *osCmd) Start() error {
 		// Any failures here are ignored, since we've already started the process running.
 		if err := AssignPidToJobObject(c.internal.Process.Pid, c.jobObject); err != nil {
 			c.options.Logger.Warn("assigning process to job object:", err)
+		} else {
+			c.startContainmentWatcher()
 		}
 	}
 	return nil
+}
+
+// startContainmentWatcher closes the job object as soon as the main
+// process exits, instead of waiting for Wait to return. With
+// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE set, closing the last job handle
+// terminates every descendant still in the job, so a descendant that
+// inherits the stdout/stderr pipes is killed promptly and Wait can
+// return without relying on WaitDelay. WaitDelay remains the bound for
+// descendants that break away from the job (JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+// or otherwise escape it while holding a pipe.
+//
+// The watcher opens its own SYNCHRONIZE handle immediately after Start.
+// exec.Cmd keeps its own process handle until Wait, so the process object
+// still exists even if the main process has already exited: OpenProcess
+// succeeds and WaitForSingleObject returns at once. The open handle also
+// pins the process object, so PID reuse cannot make the watcher wait on
+// an unrelated process.
+//
+// If OpenProcess fails, no watcher is started and behaviour falls back to
+// closing the job object from Wait, as before. closeJobObject is guarded
+// by sync.Once and shared with Wait and with the killer (which holds this
+// same *osCmd), so the job handle is closed exactly once whichever of
+// the three fires first.
+func (c *osCmd) startContainmentWatcher() {
+	if c.internal.Process == nil {
+		return
+	}
+
+	handle, err := windows.OpenProcess(
+		windows.SYNCHRONIZE,
+		false,
+		uint32(c.internal.Process.Pid), //nolint:gosec // PID is non-negative.
+	)
+	if err != nil {
+		c.options.Logger.Warn(
+			"opening process handle for containment watcher, job object will be closed by Wait:",
+			err,
+		)
+		return
+	}
+
+	c.watcherDone = make(chan struct{})
+
+	go func() {
+		defer close(c.watcherDone)
+		defer func() {
+			_ = windows.CloseHandle(handle)
+		}()
+
+		event, err := windows.WaitForSingleObject(handle, windows.INFINITE)
+		if err != nil {
+			c.options.Logger.Warn("containment watcher wait:", err)
+			return
+		}
+		if event != windows.WAIT_OBJECT_0 {
+			c.options.Logger.Warn("containment watcher wait returned unexpected event:", event)
+			return
+		}
+
+		c.closeJobObject()
+	}()
 }
 
 func (c *osCmd) Wait() error {
@@ -69,6 +143,7 @@ func (c *osCmd) closeJobObject() {
 		return
 	}
 	c.once.Do(func() {
+		c.jobCloseCount.Add(1)
 		windows.CloseHandle(c.jobObject)
 	})
 }
