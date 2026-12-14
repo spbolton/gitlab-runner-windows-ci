@@ -330,17 +330,25 @@ func TestContainmentWatcherForceKillRaceClosesJobOnce(t *testing.T) {
 // landed outside the job. The spawn margin (descendant spawn time
 // minus Start return, by which assignment has completed) shows how
 // much headroom the Go runtime startup gives in practice.
+//
+// Note the classification grace period: in the first run of this test
+// every descendant was still reported alive immediately after Wait
+// returned, even though the spawn margin showed assignment had long
+// completed and Wait had returned without ErrWaitDelay. Termination
+// via job close is asynchronous, so a descendant only counts as a
+// survivor if it is still alive after the grace period.
 func TestContainmentAssignmentRaceGoHelper(t *testing.T) {
 	const iterations = 20
 
 	survivors := 0
-	var minMargin, maxMargin time.Duration
+	var minMargin, maxMargin, maxTerminationLatency time.Duration
 
 	for i := 0; i < iterations; i++ {
 		cmd, output, _, startReturned := startContainmentHelperWithOptions(
 			t, "spawn-immediate-and-exit", 500*time.Millisecond, false)
 
 		err := waitWithTimeout(t, cmd, 5*time.Second)
+		waitReturned := time.Now()
 		pid := descendantPID(t, output.String())
 
 		margin := time.Duration(spawnUnixNano(t, output.String()) - startReturned.UnixNano())
@@ -351,6 +359,14 @@ func TestContainmentAssignmentRaceGoHelper(t *testing.T) {
 			maxMargin = margin
 		}
 
+		deadline := time.Now().Add(2 * time.Second)
+		for !processExited(pid) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if latency := time.Since(waitReturned); latency > maxTerminationLatency {
+			maxTerminationLatency = latency
+		}
+
 		if !processExited(pid) {
 			survivors++
 			t.Logf("iteration %d: descendant %d survived, margin %s, wait err %v",
@@ -359,8 +375,8 @@ func TestContainmentAssignmentRaceGoHelper(t *testing.T) {
 		}
 	}
 
-	t.Logf("assignment race (Go helper): %d/%d survivors, spawn margin min %s max %s",
-		survivors, iterations, minMargin, maxMargin)
+	t.Logf("assignment race (Go helper): %d/%d survivors, spawn margin min %s max %s, max termination latency after Wait %s",
+		survivors, iterations, minMargin, maxMargin, maxTerminationLatency)
 	assert.Zero(t, survivors, "descendant escaped the job via the assignment race")
 }
 
