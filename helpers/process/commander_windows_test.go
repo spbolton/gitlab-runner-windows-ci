@@ -4,6 +4,7 @@ package process
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"testing"
@@ -43,7 +44,9 @@ func TestNewOSCmdWaitDelayClosesJobObject(t *testing.T) {
 			start := time.Now()
 			err := cmd.Wait()
 			assert.ErrorIs(t, err, exec.ErrWaitDelay)
-			assert.Less(t, time.Since(start), 3*time.Second)
+			assert.Less(t, time.Since(start), 5*time.Second)
+			// A descendant that was not ended still holds the output.
+			assert.Equal(t, !tt.wantEnded, errors.Is(err, ErrOutputStillHeld))
 
 			// The descendant writes its PID before the parent exits.
 			require.FileExists(t, pidFile)

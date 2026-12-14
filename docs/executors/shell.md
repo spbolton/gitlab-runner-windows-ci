@@ -118,28 +118,33 @@ If it is still running when the script exits, it keeps the output open.
 
 GitLab Runner waits up to 5 seconds after the script exits for this output
 to close. It then stops waiting, logs a warning in the job log, and ends
-the processes it can reach:
+the processes it can reach. What it can reach depends on the platform:
 
-- On UNIX systems, it sends `SIGKILL` to the script's process group.
-  Processes that left the group, for example with `setsid`, keep running.
-- On Windows, when the [`FF_USE_WINDOWS_JOB_OBJECT`](../configuration/feature-flags.md)
-  feature flag is enabled, it closes the job object, which ends the
-  processes in it. Other processes keep running. These processes can still
-  hold files in the build directory open when the next job starts.
+| Platform | Ended after 5 seconds | Still running after the job |
+|----------|-----------------------|-----------------------------|
+| Linux, macOS, and other UNIX systems | Every process in the script's process group, including background processes with redirected output. | Processes that left the group, for example with `setsid`. |
+| Windows, [`FF_USE_WINDOWS_JOB_OBJECT`](../configuration/feature-flags.md) enabled | Processes in the job object. | Processes outside the job object, such as native programs started from Git Bash. |
+| Windows, `FF_USE_WINDOWS_JOB_OBJECT` disabled | None. | Every process that the script started. |
 
-Output that the process writes after this point is not in the job log,
-and the job result comes from the script's exit status.
+If a process that keeps the output open is still running after this, GitLab
+Runner logs a second warning. On Windows, such a process can keep files in
+the build directory open, and the next job that uses the directory can fail
+to clean or check it out.
 
-To keep a background process from being ended:
+Output that a process writes after GitLab Runner stops waiting is not in
+the job log. The job result comes from the script's exit status.
+
+To keep a background process from being ended or cut off:
 
 - Wait for it before the script ends.
 - Start it with its output redirected, for example
-  `command > command.log 2>&1 &`.
+  `command > command.log 2>&1 &`. On UNIX systems, the process is still
+  ended if another process keeps the output open.
 
-To wait for every process that holds the output, as earlier versions did,
-enable the [`FF_USE_LEGACY_SHELL_OUTPUT_WAIT`](../configuration/feature-flags.md)
+To wait for every process that keeps the output open, as earlier versions
+did, enable the [`FF_USE_LEGACY_SHELL_OUTPUT_WAIT`](../configuration/feature-flags.md)
 feature flag. A process that never closes the output then makes the job
 run until it times out.
 
 When a job is canceled or times out, this 5-second limit does not apply.
-Processes get the full graceful termination period described above.
+Processes get the full graceful termination period described in this section.

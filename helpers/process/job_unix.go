@@ -55,8 +55,10 @@ func (c *osCmd) Start() error {
 // descendant closed the pipes, and on expiry exec.Cmd alone reports
 // ErrWaitDelay only for a successful exit and does not kill anything.
 //
-// Descendants that do not hold the pipes, such as a background process with
-// redirected output, are left running, as before. Once KillAndWait has
+// A descendant that left the group (setsid) and holds the pipes is not
+// killed; the error then also matches ErrOutputStillHeld. Descendants that
+// do not hold the pipes, such as a background process with redirected
+// output, are left running, as before. Once KillAndWait has
 // started to terminate the command, Wait waits as it would without
 // WaitDelay, so descendants keep the configured graceful kill timeout.
 func (c *osCmd) Wait() error {
@@ -70,8 +72,8 @@ func (c *osCmd) Wait() error {
 		return err
 	}
 
-	expired, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.killProcessGroup, drainTimeout)
-	return waitDelayResult(expired, err, copyErr)
+	expired, held, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.killProcessGroup)
+	return waitDelayResult(expired, held, err, copyErr)
 }
 
 func (c *osCmd) terminationStarted() {

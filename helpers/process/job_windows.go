@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/sirupsen/logrus"
@@ -78,8 +77,10 @@ func (c *osCmd) Start() error {
 // the process exited, Wait closes the job object, which ends the processes
 // still in it, waits briefly for the rest of the output, then stops copying
 // and returns. The returned error then matches exec.ErrWaitDelay, joined
-// with the *exec.ExitError for a non-zero exit. Processes outside the job
-// keep running and can no longer write to the job's output. Once
+// with the *exec.ExitError for a non-zero exit. Processes outside the job,
+// or every process when the job object is not used, keep running and can
+// no longer write to the job's output; if one still held the output after
+// the drain, the error also matches ErrOutputStillHeld. Once
 // KillAndWait has started to terminate the command, Wait waits as it would
 // without WaitDelay, so descendants keep the configured graceful kill
 // timeout.
@@ -87,12 +88,8 @@ func (c *osCmd) Wait() error {
 	err := c.internal.Wait()
 
 	if c.output != nil {
-		var drain time.Duration
-		if c.options.UseWindowsJobObject {
-			drain = drainTimeout
-		}
-		expired, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.closeJobObject, drain)
-		err = waitDelayResult(expired, err, copyErr)
+		expired, held, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.closeJobObject)
+		err = waitDelayResult(expired, held, err, copyErr)
 	}
 
 	c.closeJobObject()

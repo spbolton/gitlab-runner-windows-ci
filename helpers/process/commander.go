@@ -34,7 +34,8 @@ type CommandOptions struct {
 	// whatever the exit status. On Unix it kills the process group; on
 	// Windows it closes the job object, when enabled. Descendants that left
 	// the group or job (setsid, breakaway) keep running; Wait is still
-	// bounded.
+	// bounded, and when one of them still holds the output the error also
+	// matches ErrOutputStillHeld.
 	WaitDelay time.Duration
 
 	UseWindowsJobObject bool

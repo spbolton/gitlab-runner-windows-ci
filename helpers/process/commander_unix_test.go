@@ -44,6 +44,7 @@ func TestNewOSCmdWaitDelayKillsProcessGroup(t *testing.T) {
 			mode: "parent",
 			assertWaitFn: func(t *testing.T, err error) {
 				assert.ErrorIs(t, err, exec.ErrWaitDelay)
+				assert.NotErrorIs(t, err, ErrOutputStillHeld, "the group kill must release the output")
 			},
 		},
 		"exit 3": {
@@ -98,6 +99,7 @@ func TestNewOSCmdWaitDelayKillsProcessGroup(t *testing.T) {
 			err := cmd.Wait()
 			assert.Less(t, time.Since(start), 5*time.Second, "Wait should be bounded by WaitDelay")
 			tt.assertWaitFn(t, err)
+			assert.NotErrorIs(t, err, ErrOutputStillHeld, "the group kill must release the output")
 
 			// The descendant writes the marker 1.5s after it is ready unless
 			// it has been killed. Wait past that point before checking.
@@ -136,6 +138,35 @@ func TestNewOSCmdWaitDelayKeepsDetachedBackgroundProcess(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond, "detached background process was killed")
 }
 
+// TestNewOSCmdWaitDelayReportsDescendantOutsideGroup checks that a
+// descendant that left the process group and holds the output is not
+// killed, and that Wait reports it with ErrOutputStillHeld.
+func TestNewOSCmdWaitDelayReportsDescendantOutsideGroup(t *testing.T) {
+	pidFile := helperPIDFile(t)
+
+	var stdout bytes.Buffer
+	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelayUnix$", "--", "parent-setsid"}, CommandOptions{
+		Env: append(os.Environ(),
+			"GO_WANT_HELPER_PROCESS=1",
+			"GO_HELPER_PID_FILE="+pidFile,
+		),
+		Stdout:    &stdout,
+		Stderr:    &stdout,
+		WaitDelay: 200 * time.Millisecond,
+	})
+	require.NoError(t, cmd.Start())
+
+	start := time.Now()
+	err := cmd.Wait()
+	assert.Less(t, time.Since(start), 5*time.Second, "Wait should be bounded by WaitDelay")
+	assert.ErrorIs(t, err, exec.ErrWaitDelay)
+	assert.ErrorIs(t, err, ErrOutputStillHeld)
+
+	p, err := findHelperDescendant(pidFile)
+	require.NoError(t, err)
+	assert.NoError(t, p.Signal(syscall.Signal(0)), "the descendant outside the group should still be running")
+}
+
 func TestHelperProcessWaitDelayUnix(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
@@ -143,6 +174,27 @@ func TestHelperProcessWaitDelayUnix(t *testing.T) {
 
 	mode := os.Args[len(os.Args)-1]
 	switch mode {
+	case "parent-setsid":
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcessWaitDelayUnix$", "--", "descendant-setsid")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		child.Env = os.Environ()
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		// Exit once the descendant has recorded its PID.
+		for range 100 {
+			if _, err := os.Stat(os.Getenv("GO_HELPER_PID_FILE")); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		os.Exit(0)
+	case "descendant-setsid":
+		writeHelperPID()
+		time.Sleep(30 * time.Second)
+		os.Exit(0)
 	case "parent", "parent-fail", "parent-wait", "parent-detached":
 		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcessWaitDelayUnix$", "--", "descendant")
 		if mode != "parent-detached" {

@@ -58,6 +58,14 @@ func TestExecutor_Run(t *testing.T) {
 				FailureReason: common.ScriptFailure,
 			},
 		},
+		"wait delay expired with output still held": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(errors.Join(exec.ErrWaitDelay, process.ErrOutputStillHeld)).Once()
+				mCmd.On("ProcessState").Return(exitZeroState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+		},
 		"wait delay expired without process state": {
 			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
 				mCmd.On("Start").Return(nil).Once()

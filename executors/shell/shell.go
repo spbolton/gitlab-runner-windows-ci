@@ -125,6 +125,11 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 					"Wait for background processes before the script ends, or start them with their output "+
 					"redirected, for example: command > command.log 2>&1 &",
 				shellWaitDelay))
+			if errors.Is(waitErr, process.ErrOutputStillHeld) {
+				s.BuildLogger.Warningln(
+					"A process started by the job could not be ended and is still running after the job. " +
+						"It may keep files in the build directory open and affect the next job that uses it.")
+			}
 			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
 		}
 		var exitErr *exec.ExitError
