@@ -110,3 +110,36 @@ child processes, and after 10 minutes sends `SIGKILL`. This allows for
 graceful termination for the process. Windows doesn't have a `SIGTERM`
 equivalent, so the kill signal is sent twice. The second is sent after
 10 minutes.
+
+### Background processes that outlive the script
+
+A background process started by the job script inherits the job's output.
+If it is still running when the script exits, it keeps the output open.
+
+GitLab Runner waits up to 5 seconds after the script exits for this output
+to close. It then stops waiting, logs a warning in the job log, and ends
+the processes it can reach:
+
+- On UNIX systems, it sends `SIGKILL` to the script's process group.
+  Processes that left the group, for example with `setsid`, keep running.
+- On Windows, when the [`FF_USE_WINDOWS_JOB_OBJECT`](../configuration/feature-flags.md)
+  feature flag is enabled, it closes the job object, which ends the
+  processes in it. Other processes keep running. These processes can still
+  hold files in the build directory open when the next job starts.
+
+Output that the process writes after this point is not in the job log,
+and the job result comes from the script's exit status.
+
+To keep a background process from being ended:
+
+- Wait for it before the script ends.
+- Start it with its output redirected, for example
+  `command > command.log 2>&1 &`.
+
+To wait for every process that holds the output, as earlier versions did,
+enable the [`FF_USE_LEGACY_SHELL_OUTPUT_WAIT`](../configuration/feature-flags.md)
+feature flag. A process that never closes the output then makes the job
+run until it times out.
+
+When a job is canceled or times out, this 5-second limit does not apply.
+Processes get the full graceful termination period described above.

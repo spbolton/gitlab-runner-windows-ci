@@ -20,6 +20,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/process"
 	"gitlab.com/gitlab-org/gitlab-runner/shells/shellstest"
 )
@@ -238,6 +239,53 @@ func TestExecutor_Run_ExitCodeWiring(t *testing.T) {
 		assert.Equal(t, exitErr, buildErr.Inner,
 			"Inner must be the original error, preserving messages like 'signal: killed'")
 	})
+}
+
+func TestExecutor_Run_WaitDelayFeatureFlag(t *testing.T) {
+	tests := map[string]struct {
+		featureFlags      map[string]bool
+		expectedWaitDelay time.Duration
+	}{
+		"default bounds the wait": {
+			expectedWaitDelay: shellWaitDelay,
+		},
+		"legacy flag waits for every output holder": {
+			featureFlags:      map[string]bool{featureflags.UseLegacyShellOutputWait: true},
+			expectedWaitDelay: 0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, mCmd, cleanup := setupProcessMocks(t)
+			defer cleanup()
+
+			var options process.CommandOptions
+			newCommander = func(_ string, _ []string, o process.CommandOptions) process.Commander {
+				options = o
+				return mCmd
+			}
+
+			mCmd.On("Start").Return(nil).Once()
+			mCmd.On("Wait").Return(nil).Once()
+
+			executor := executor{
+				AbstractExecutor: executors.AbstractExecutor{
+					Build: &common.Build{
+						Job: spec.Job{},
+						Runner: &common.RunnerConfig{
+							RunnerSettings: common.RunnerSettings{FeatureFlags: tt.featureFlags},
+						},
+					},
+					BuildShell: &common.ShellConfiguration{Command: "bash"},
+				},
+			}
+
+			err := executor.Run(common.ExecutorCommand{Script: "echo hello", Context: t.Context()})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedWaitDelay, options.WaitDelay)
+		})
+	}
 }
 
 func TestExitCodeNormalization_WindowsDWORD(t *testing.T) {

@@ -73,6 +73,12 @@ func (kw *osKillWait) KillAndWait(command Commander, waitCh chan error) error {
 		"PID": process.Pid,
 	})
 
+	// From here the configured graceful and force kill timeouts bound the
+	// wait, not the command's WaitDelay.
+	if n, ok := command.(terminationNotifier); ok {
+		n.terminationStarted()
+	}
+
 	processKiller := newProcessKiller(log, command)
 	processKiller.Terminate()
 

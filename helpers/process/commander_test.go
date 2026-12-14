@@ -60,6 +60,52 @@ func TestNewOSCmdWaitDelayNonZeroParent(t *testing.T) {
 	assert.Less(t, time.Since(start), 5*time.Second)
 }
 
+// TestNewOSCmdWaitDelayDuringTermination checks that once KillAndWait has
+// started to terminate the command, Wait does not stop the descendant when
+// the delay expires but waits for it, as it would without the delay, so the
+// configured graceful kill timeout still applies.
+func TestNewOSCmdWaitDelayDuringTermination(t *testing.T) {
+	pidFile := helperPIDFile(t)
+
+	var stdout bytes.Buffer
+	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelay$", "--", "parent"}, CommandOptions{
+		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "GO_HELPER_PID_FILE="+pidFile),
+		Stdout:    &stdout,
+		Stderr:    &stdout,
+		WaitDelay: 200 * time.Millisecond,
+	})
+	require.NoError(t, cmd.Start())
+
+	notifier, ok := cmd.(terminationNotifier)
+	require.True(t, ok, "the OS command must accept termination notices")
+	notifier.terminationStarted()
+
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- cmd.Wait() }()
+
+	select {
+	case err := <-waitErr:
+		t.Fatalf("Wait returned during termination before the descendant exited: %v", err)
+	case <-time.After(2 * time.Second):
+	}
+
+	// Ending the descendant, as the force kill would, releases the pipe.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(pidFile)
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	p, err := findHelperDescendant(pidFile)
+	require.NoError(t, err)
+	require.NoError(t, p.Kill())
+
+	select {
+	case err := <-waitErr:
+		assert.NotErrorIs(t, err, exec.ErrWaitDelay)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the descendant exited")
+	}
+}
+
 func TestHelperProcessWaitDelay(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return

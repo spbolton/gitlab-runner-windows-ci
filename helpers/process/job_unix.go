@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -18,6 +19,10 @@ type osCmd struct {
 	// exec.ErrWaitDelay alone does not report when the process exited
 	// with a non-zero status.
 	output *outputPipes
+
+	// terminating is set by KillAndWait, after which the graceful and force
+	// kill timeouts bound Wait instead of WaitDelay.
+	terminating atomic.Bool
 }
 
 func (c *osCmd) Start() error {
@@ -51,10 +56,12 @@ func (c *osCmd) Start() error {
 // ErrWaitDelay only for a successful exit and does not kill anything.
 //
 // Descendants that do not hold the pipes, such as a background process with
-// redirected output, are left running, as before.
+// redirected output, are left running, as before. Once KillAndWait has
+// started to terminate the command, Wait waits as it would without
+// WaitDelay, so descendants keep the configured graceful kill timeout.
 func (c *osCmd) Wait() error {
 	err := c.internal.Wait()
-	if errors.Is(err, exec.ErrWaitDelay) {
+	if errors.Is(err, exec.ErrWaitDelay) && !c.terminating.Load() {
 		// exec gave up on its own stdin copy.
 		c.killProcessGroup()
 	}
@@ -63,8 +70,12 @@ func (c *osCmd) Wait() error {
 		return err
 	}
 
-	expired, copyErr := c.output.wait(c.options.WaitDelay, c.killProcessGroup, drainTimeout)
+	expired, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.killProcessGroup, drainTimeout)
 	return waitDelayResult(expired, err, copyErr)
+}
+
+func (c *osCmd) terminationStarted() {
+	c.terminating.Store(true)
 }
 
 func (c *osCmd) Process() *os.Process {

@@ -92,7 +92,9 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		Stdout:              stdout,
 		Stderr:              stderr,
 		UseWindowsJobObject: s.Build.IsFeatureFlagOn(featureflags.UseWindowsJobObject),
-		WaitDelay:           shellWaitDelay,
+	}
+	if !s.Build.IsFeatureFlagOn(featureflags.UseLegacyShellOutputWait) {
+		cmdOpts.WaitDelay = shellWaitDelay
 	}
 
 	args := s.BuildShell.Arguments

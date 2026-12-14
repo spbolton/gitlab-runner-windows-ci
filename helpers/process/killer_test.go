@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 func mockKillerFactory(t *testing.T) *mockKiller {
@@ -103,4 +104,37 @@ func TestOSKillWait_KillAndWait(t *testing.T) {
 			assert.ErrorIs(t, testCase.expectedError, err)
 		})
 	}
+}
+
+// terminationRecorder is a Commander that records whether KillAndWait told
+// it that termination had started.
+type terminationRecorder struct {
+	*MockCommander
+	started bool
+}
+
+func (r *terminationRecorder) terminationStarted() {
+	r.started = true
+}
+
+func TestOSKillWait_KillAndWaitNotifiesTermination(t *testing.T) {
+	waitCh := make(chan error, 1)
+
+	killerMock := mockKillerFactory(t)
+	loggerMock := NewMockLogger(t)
+	commanderMock := NewMockCommander(t)
+	cmd := &terminationRecorder{MockCommander: commanderMock}
+
+	commanderMock.On("Process").Return(&os.Process{Pid: 1234})
+	loggerMock.On("WithFields", mock.Anything).Return(loggerMock)
+	killerMock.On("Terminate").Run(func(_ mock.Arguments) {
+		// The command must know before it is signalled, so that a Wait
+		// that returns on the signal already sees it.
+		assert.True(t, cmd.started)
+		waitCh <- nil
+	})
+
+	kw := NewOSKillWait(loggerMock, 100*time.Millisecond, 100*time.Millisecond)
+	require.NoError(t, kw.KillAndWait(cmd, waitCh))
+	assert.True(t, cmd.started)
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -27,6 +28,10 @@ type osCmd struct {
 	// exec.ErrWaitDelay alone does not report when the process exited
 	// with a non-zero status.
 	output *outputPipes
+
+	// terminating is set by KillAndWait, after which the graceful and force
+	// kill timeouts bound Wait instead of WaitDelay.
+	terminating atomic.Bool
 }
 
 func (c *osCmd) Start() error {
@@ -74,7 +79,10 @@ func (c *osCmd) Start() error {
 // still in it, waits briefly for the rest of the output, then stops copying
 // and returns. The returned error then matches exec.ErrWaitDelay, joined
 // with the *exec.ExitError for a non-zero exit. Processes outside the job
-// keep running and can no longer write to the job's output.
+// keep running and can no longer write to the job's output. Once
+// KillAndWait has started to terminate the command, Wait waits as it would
+// without WaitDelay, so descendants keep the configured graceful kill
+// timeout.
 func (c *osCmd) Wait() error {
 	err := c.internal.Wait()
 
@@ -83,12 +91,16 @@ func (c *osCmd) Wait() error {
 		if c.options.UseWindowsJobObject {
 			drain = drainTimeout
 		}
-		expired, copyErr := c.output.wait(c.options.WaitDelay, c.closeJobObject, drain)
+		expired, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load, c.closeJobObject, drain)
 		err = waitDelayResult(expired, err, copyErr)
 	}
 
 	c.closeJobObject()
 	return err
+}
+
+func (c *osCmd) terminationStarted() {
+	c.terminating.Store(true)
 }
 
 func (c *osCmd) Process() *os.Process {

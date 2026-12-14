@@ -35,11 +35,22 @@ func waitDelayResult(expired bool, err, copyErr error) error {
 	}
 }
 
+// terminationNotifier is implemented by commands whose Wait behaves
+// differently once KillAndWait has started to terminate them.
+type terminationNotifier interface {
+	terminationStarted()
+}
+
 // wait waits up to delay for the copies to finish after the process has
 // exited. If they have not, it calls stop to end the processes still holding
 // the pipes, waits up to drain for the rest of the output, then abandons the
 // copies. It reports whether the delay expired, and the copy error.
-func (p *outputPipes) wait(delay time.Duration, stop func(), drain time.Duration) (bool, error) {
+//
+// If terminating reports true when the delay expires, the command is being
+// cancelled and its descendants are shutting down within the graceful kill
+// timeout, so wait does not stop them and waits for the copies as it would
+// without a delay. KillAndWait's force kill then bounds the wait.
+func (p *outputPipes) wait(delay time.Duration, terminating func() bool, stop func(), drain time.Duration) (bool, error) {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 
@@ -47,6 +58,10 @@ func (p *outputPipes) wait(delay time.Duration, stop func(), drain time.Duration
 	case copyErr := <-p.done:
 		return false, copyErr
 	case <-timer.C:
+	}
+
+	if terminating != nil && terminating() {
+		return false, <-p.done
 	}
 
 	if stop != nil {
