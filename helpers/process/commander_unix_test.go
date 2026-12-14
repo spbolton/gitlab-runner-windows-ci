@@ -74,7 +74,7 @@ func TestNewOSCmdWaitDelayKillsProcessGroup(t *testing.T) {
 			marker := filepath.Join(dir, "still-running")
 
 			var stdout bytes.Buffer
-			cmd := NewOSCmd(os.Args[0], []string{"-test.run=TestHelperProcessWaitDelayUnix", "--", tt.mode}, CommandOptions{
+			cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelayUnix$", "--", tt.mode}, CommandOptions{
 				Env: append(os.Environ(),
 					"GO_WANT_HELPER_PROCESS=1",
 					"GO_HELPER_READY="+ready,
@@ -116,7 +116,7 @@ func TestNewOSCmdWaitDelayKeepsDetachedBackgroundProcess(t *testing.T) {
 	marker := filepath.Join(dir, "still-running")
 
 	var stdout bytes.Buffer
-	cmd := NewOSCmd(os.Args[0], []string{"-test.run=TestHelperProcessWaitDelayUnix", "--", "parent-detached"}, CommandOptions{
+	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelayUnix$", "--", "parent-detached"}, CommandOptions{
 		Env: append(os.Environ(),
 			"GO_WANT_HELPER_PROCESS=1",
 			"GO_HELPER_READY="+filepath.Join(dir, "ready"),
@@ -144,7 +144,7 @@ func TestHelperProcessWaitDelayUnix(t *testing.T) {
 	mode := os.Args[len(os.Args)-1]
 	switch mode {
 	case "parent", "parent-fail", "parent-wait", "parent-detached":
-		child := exec.Command(os.Args[0], "-test.run=TestHelperProcessWaitDelayUnix", "--", "descendant")
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcessWaitDelayUnix$", "--", "descendant")
 		if mode != "parent-detached" {
 			child.Stdout = os.Stdout
 			child.Stderr = os.Stderr

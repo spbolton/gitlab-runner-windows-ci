@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/sirupsen/logrus"
@@ -20,6 +21,12 @@ type osCmd struct {
 	// to ensure the job object is only closed one.
 	jobObject windows.Handle
 	once      sync.Once
+
+	// output is set when WaitDelay is used. It owns the stdout and stderr
+	// pipes so that Wait can tell when the delay expired, which
+	// exec.ErrWaitDelay alone does not report when the process exited
+	// with a non-zero status.
+	output *outputPipes
 }
 
 func (c *osCmd) Start() error {
@@ -33,8 +40,21 @@ func (c *osCmd) Start() error {
 		c.jobObject = jobObj
 	}
 
+	if c.options.WaitDelay > 0 {
+		output, err := newOutputPipes(c.internal)
+		if err != nil {
+			c.closeJobObject()
+			return fmt.Errorf("starting OS command: %w", err)
+		}
+		c.output = output
+	}
+
 	err := c.internal.Start()
+	if c.output != nil {
+		c.output.started(err == nil)
+	}
 	if err != nil {
+		c.closeJobObject()
 		return fmt.Errorf("starting OS command: %w", err)
 	}
 
@@ -47,8 +67,26 @@ func (c *osCmd) Start() error {
 	return nil
 }
 
+// Wait waits for the process to exit and for its output to be copied.
+//
+// When WaitDelay is set and the output pipes are still held WaitDelay after
+// the process exited, Wait closes the job object, which ends the processes
+// still in it, waits briefly for the rest of the output, then stops copying
+// and returns. The returned error then matches exec.ErrWaitDelay, joined
+// with the *exec.ExitError for a non-zero exit. Processes outside the job
+// keep running and can no longer write to the job's output.
 func (c *osCmd) Wait() error {
 	err := c.internal.Wait()
+
+	if c.output != nil {
+		var drain time.Duration
+		if c.options.UseWindowsJobObject {
+			drain = drainTimeout
+		}
+		expired, copyErr := c.output.wait(c.options.WaitDelay, c.closeJobObject, drain)
+		err = waitDelayResult(expired, err, copyErr)
+	}
+
 	c.closeJobObject()
 	return err
 }

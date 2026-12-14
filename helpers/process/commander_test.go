@@ -19,7 +19,7 @@ import (
 func TestNewOSCmdWaitDelay(t *testing.T) {
 	var stdout bytes.Buffer
 
-	cmd := NewOSCmd(os.Args[0], []string{"-test.run=TestHelperProcessWaitDelay", "--", "parent"}, CommandOptions{
+	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelay$", "--", "parent"}, CommandOptions{
 		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
 		Stdout:    &stdout,
 		Stderr:    &stdout,
@@ -36,7 +36,7 @@ func TestNewOSCmdWaitDelay(t *testing.T) {
 
 func TestNewOSCmdWaitDelayNonZeroParent(t *testing.T) {
 	var stdout bytes.Buffer
-	cmd := NewOSCmd(os.Args[0], []string{"-test.run=TestHelperProcessWaitDelay", "--", "parent-fail"}, CommandOptions{
+	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelay$", "--", "parent-fail"}, CommandOptions{
 		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
 		Stdout:    &stdout,
 		Stderr:    &stdout,
@@ -47,6 +47,8 @@ func TestNewOSCmdWaitDelayNonZeroParent(t *testing.T) {
 	start := time.Now()
 	err := cmd.Wait()
 
+	// The delay expired, which Wait reports after a non-zero exit too.
+	assert.ErrorIs(t, err, exec.ErrWaitDelay)
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, 3, exitErr.ExitCode())
@@ -62,7 +64,7 @@ func TestHelperProcessWaitDelay(t *testing.T) {
 
 	switch os.Args[len(os.Args)-1] {
 	case "parent", "parent-fail":
-		child := exec.Command(os.Args[0], "-test.run=TestHelperProcessWaitDelay", "--", "grandchild")
+		child := exec.Command(os.Args[0], "-test.run=^TestHelperProcessWaitDelay$", "--", "grandchild")
 		child.Stdout = os.Stdout
 		child.Stderr = os.Stderr
 		child.Env = os.Environ()
@@ -73,6 +75,7 @@ func TestHelperProcessWaitDelay(t *testing.T) {
 		if os.Args[len(os.Args)-1] == "parent-fail" {
 			os.Exit(3)
 		}
+		os.Exit(0)
 	case "grandchild":
 		time.Sleep(10 * time.Second)
 	}
