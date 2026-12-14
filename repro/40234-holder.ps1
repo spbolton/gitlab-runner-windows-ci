@@ -1,28 +1,42 @@
-# gitlab-runner #40234: who holds the job's stdout/stderr write end when
-# step_script hangs on the Windows shell executor (bash)?
+# gitlab-runner #40234: who holds the job's output pipe when step_script
+# hangs on the Windows shell executor with Git Bash?
 #
-# Runs the real gitlab-runner (run-single, shell executor, Git Bash,
-# FF_USE_WINDOWS_JOB_OBJECT=true) against a local mock of the runner API.
-# For any case still running after $diagAt seconds it records every process
+# Mirrors the reporter's setup as closely as we can without their installer:
+#  - gitlab-runner.exe and config.toml in C:\gitlab-runner, config copied from
+#    the issue (concurrent = 3, builds_dir "/c/gitlab-runner/builds",
+#    shell "bash", FF_USE_WINDOWS_JOB_OBJECT = true,
+#    FF_USE_WINDOWS_LEGACY_PROCESS_STRATEGY = false, FF_GIT_URLS_WITHOUT_TOKENS)
+#    pointing at a local mock of the runner API;
+#  - started by a Windows scheduled task whose action is the reporter's exact
+#    command: pwsh.exe -ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden
+#    -Command "Set-Location ...; & '...gitlab-runner.exe' run --config ...";
+#  - each job does a real git fetch, runs before_script.sh, then the
+#    reporter's .gitlab-ci.yml script verbatim against a stand-in NSIS
+#    installer named MyApp-26.0.0-PREVIEW.exe in windows-installer/.
+#
+# A case counts as hung when no final job update arrives $diagAfter seconds
+# after the script's last line. The harness then records every process
 # created since the case started (parent, parent alive, job membership,
-# command line), the runner's pipe handles, whether bash/cmd/powershell are
-# still running, and then kills the new processes one at a time, newest
-# first, to find the one whose death lets the step finish. If none does,
-# that is logged as NOT_UNBLOCKED, which would point at the runner itself.
-#
-# Arguments: -PreExe/-PostExe (runner binaries), -Work (scratch dir),
-# -Nsis (makensis.exe path, optional).
+# command line, pipe handles), whether bash/cmd/powershell are still running,
+# and kills the new processes one at a time, newest first, until the job
+# completes. UNBLOCKED_BY names the holder; NOT_UNBLOCKED would point at the
+# runner itself.
 param(
     [Parameter(Mandatory)] [string] $PreExe,
-    [string] $PostExe,
+    [Parameter(Mandatory)] [string] $PostExe,
     [Parameter(Mandatory)] [string] $Work,
-    [string] $Nsis
+    [Parameter(Mandatory)] [string] $Nsis
 )
 $ErrorActionPreference = 'Continue'
-$diagAt = 20
-$watchdogAt = 75
+$diagAfter = 20
+$port = 18234
+$runnerDir = 'C:\gitlab-runner'
+$taskName = 'gitlab-runner-40234'
+$installDirWin = 'C:\Program Files\MyApp 26'
 function Log($m) { Write-Host ('[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss.fff'), $m) }
-New-Item -ItemType Directory -Force -Path $Work | Out-Null
+New-Item -ItemType Directory -Force -Path $Work, $runnerDir | Out-Null
+$state = Join-Path $Work 'mock-state'
+New-Item -ItemType Directory -Force -Path $state | Out-Null
 
 Add-Type -TypeDefinition @'
 using System;
@@ -36,7 +50,7 @@ public static class JobProbe {
     static extern bool CloseHandle(IntPtr h);
     public static string InAnyJob(int pid) {
         IntPtr h = OpenProcess(0x1000, false, pid);
-        if (h == IntPtr.Zero) return "unknown(" + Marshal.GetLastWin32Error() + ")";
+        if (h == IntPtr.Zero) return "unknown";
         try {
             bool r;
             if (!IsProcessInJob(h, IntPtr.Zero, out r)) return "unknown";
@@ -47,10 +61,14 @@ public static class JobProbe {
 '@
 
 # --- tools --------------------------------------------------------------
-$bashExe = 'C:\Program Files\Git\bin\bash.exe'
-if (-not (Test-Path $bashExe)) { Log 'VERDICT FAIL Git Bash missing'; exit 1 }
-$bashDir = Split-Path $bashExe
-& $bashExe --version 2>&1 | Select-Object -First 1 | ForEach-Object { Log "bash: $_" }
+$gitBin = 'C:\Program Files\Git\bin'
+# The reporter's runner resolves "bash" from PATH to Git Bash (the script
+# uses cygpath). Make sure the scheduled task sees the same.
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+if (-not $machinePath.StartsWith($gitBin)) {
+    [Environment]::SetEnvironmentVariable('Path', "$gitBin;$machinePath", 'Machine')
+}
+Log "machine PATH starts: $(([Environment]::GetEnvironmentVariable('Path', 'Machine')).Substring(0, 80))"
 
 $handleExe = $null
 try {
@@ -59,67 +77,97 @@ try {
     $handleExe = "$Work\handle\handle64.exe"
 } catch { Log "handle64 unavailable: $($_.Exception.Message)" }
 
-function PipeHandles($label, [int]$targetPid) {
+function PipeHandles([string] $label, [int] $targetPid) {
     if (-not $handleExe) { return }
-    $lines = & $handleExe -accepteula -nobanner -a -p $targetPid 2>&1 | Select-String -Pattern 'NamedPipe'
-    Log ("PIPES {0} pid={1} count={2}" -f $label, $targetPid, @($lines).Count)
+    $lines = @(& $handleExe -accepteula -nobanner -a -p $targetPid 2>&1 | Select-String -Pattern 'NamedPipe')
+    Log ('PIPES {0} pid={1} count={2}' -f $label, $targetPid, $lines.Count)
     $lines | Select-Object -First 12 | ForEach-Object { Log "    $($_.Line.Trim())" }
 }
 
-# Long-lived stand-in for an application or helper: sleeps N seconds.
-$sleeperDir = Join-Path $Work 'sleeper'
-New-Item -ItemType Directory -Force -Path $sleeperDir | Out-Null
-Set-Content -Path "$sleeperDir\go.mod" -Encoding ascii -Value @('module sleeper', '', 'go 1.23')
-Set-Content -Path "$sleeperDir\main.go" -Encoding ascii -Value @(
-    'package main',
-    'import ("os"; "strconv"; "time")',
-    'func main() { n := 60; if len(os.Args) > 1 { n, _ = strconv.Atoi(os.Args[1]) }; time.Sleep(time.Duration(n) * time.Second) }'
+function GoBuild([string] $name, [string] $source, [string] $out) {
+    $dir = Join-Path $Work "src-$name"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Set-Content -Path "$dir\go.mod" -Encoding ascii -Value @("module $name", '', 'go 1.23')
+    Set-Content -Path "$dir\main.go" -Encoding ascii -Value $source
+    Push-Location $dir
+    & go build -o $out . 2>&1 | ForEach-Object { Log "build $name : $_" }
+    Pop-Location
+    if (-not (Test-Path $out)) { throw "build $name failed" }
+}
+
+# Stand-in application. As myapp.exe it starts javaw.exe from its own
+# directory (like a launch4j launcher starting the JVM) and waits for it;
+# under any other name it just sleeps. Args: seconds.
+GoBuild 'app' @'
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
 )
-$sleeper = "$Work\sleeper.exe"
-Push-Location $sleeperDir; & go build -o $sleeper . 2>&1 | ForEach-Object { Log "sleeper build: $_" }; Pop-Location
-if (-not (Test-Path $sleeper)) { Log 'VERDICT FAIL sleeper build failed'; exit 1 }
 
-# NSIS installers: plain, Exec-launch, nsExec helper.
+func main() {
+	n := 60
+	if len(os.Args) > 1 {
+		n, _ = strconv.Atoi(os.Args[1])
+	}
+	self, _ := os.Executable()
+	if strings.EqualFold(filepath.Base(self), "myapp.exe") {
+		c := exec.Command(filepath.Join(filepath.Dir(self), "javaw.exe"), strconv.Itoa(n))
+		c.Stdout, c.Stderr = os.Stdout, os.Stderr
+		if c.Start() == nil {
+			c.Wait()
+			return
+		}
+	}
+	time.Sleep(time.Duration(n) * time.Second)
+}
+'@ "$Work\app.exe"
+
+# NSIS installers: plain; Exec of the app at the end; nsExec starting a
+# helper. Installs to C:\Program Files\MyApp 26 like the reporter's job.
+$nsi = Join-Path $Work 'myapp.nsi'
+Set-Content -Path $nsi -Encoding ascii -Value (@'
+Unicode true
+Name "MyApp"
+OutFile "${OUT}"
+InstallDir "$PROGRAMFILES64\MyApp 26"
+RequestExecutionLevel admin
+Section
+  SetOutPath $INSTDIR
+  File /oname=myapp.exe "@APP@"
+  File /oname=javaw.exe "@APP@"
+  File /oname=helper.exe "@APP@"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyApp40234" "DisplayName" "MyApp"
+!ifdef LAUNCH_EXEC
+  Exec '"$INSTDIR\myapp.exe" 60'
+!endif
+!ifdef NSEXEC_HELPER
+  nsExec::Exec 'cmd.exe /c start "" /b "$INSTDIR\helper.exe" 60 >NUL 2>&1'
+  Pop $0
+!endif
+SectionEnd
+'@).Replace('@APP@', "$Work\app.exe")
 $installers = @{}
-if ($Nsis -and (Test-Path $Nsis)) {
-    $nsi = Join-Path $Work 'myapp.nsi'
-    $sleeperNsis = $sleeper
-    Set-Content -Path $nsi -Encoding ascii -Value @(
-        'Unicode true',
-        'Name "MyApp"',
-        'OutFile "${OUT}"',
-        'InstallDir "C:\myapp-default"',
-        'RequestExecutionLevel admin',
-        'Section',
-        '  SetOutPath $INSTDIR',
-        ('  File /oname=myapp.exe "' + $sleeperNsis + '"'),
-        ('  File /oname=helper.exe "' + $sleeperNsis + '"'),
-        '  WriteUninstaller "$INSTDIR\uninstall.exe"',
-        '  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\MyApp40234" "DisplayName" "MyApp"',
-        '!ifdef LAUNCH_EXEC',
-        '  Exec ''"$INSTDIR\myapp.exe" 60''',
-        '!endif',
-        '!ifdef NSEXEC_HELPER',
-        '  nsExec::Exec ''cmd.exe /c start "" /b "$INSTDIR\helper.exe" 60 >NUL 2>&1''',
-        '  Pop $0',
-        '!endif',
-        'SectionEnd'
-    )
-    foreach ($kind in 'plain', 'exec', 'nsexec') {
-        $out = Join-Path $Work "MyApp-$kind-setup.exe"
-        $defs = @("/DOUT=$out")
-        if ($kind -eq 'exec') { $defs += '/DLAUNCH_EXEC' }
-        if ($kind -eq 'nsexec') { $defs += '/DNSEXEC_HELPER' }
-        & $Nsis /V2 @defs $nsi 2>&1 | Select-Object -Last 3 | ForEach-Object { Log "makensis[$kind]: $_" }
-        if (Test-Path $out) { $installers[$kind] = $out; Log "INSTALLER $kind $out" } else { Log "INSTALLER $kind build FAILED" }
-    }
-} else { Log 'NSIS not available: installer cases skipped' }
+foreach ($kind in 'plain', 'exec', 'nsexec') {
+    $out = Join-Path $Work "MyApp-$kind-setup.exe"
+    $defs = @("/DOUT=$out")
+    if ($kind -eq 'exec') { $defs += '/DLAUNCH_EXEC' }
+    if ($kind -eq 'nsexec') { $defs += '/DNSEXEC_HELPER' }
+    & $Nsis /V2 @defs $nsi 2>&1 | Select-Object -Last 3 | ForEach-Object { Log "makensis $kind : $_" }
+    if (-not (Test-Path $out)) { throw "installer $kind failed" }
+    $installers[$kind] = $out
+    Log "INSTALLER $kind $out"
+}
 
-# --- mock runner API ------------------------------------------------------
-$mockDir = Join-Path $Work 'mock'
-New-Item -ItemType Directory -Force -Path $mockDir | Out-Null
-Set-Content -Path "$mockDir\go.mod" -Encoding ascii -Value @('module mockapi', '', 'go 1.23')
-Set-Content -Path "$mockDir\main.go" -Encoding ascii -Value @'
+# Mock runner API: serves released jobs in id order, one per request, and
+# records traces and job updates per job id.
+GoBuild 'mock' @'
 package main
 
 import (
@@ -128,6 +176,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -141,240 +192,319 @@ func appendFile(path string, data []byte) {
 	f.Write(data)
 }
 
+var idRe = regexp.MustCompile(`/api/v4/jobs/(\d+)`)
+
 func main() {
-	var jobFile, traceFile, resultFile, addr string
-	flag.StringVar(&jobFile, "job", "", "")
-	flag.StringVar(&traceFile, "trace", "", "")
-	flag.StringVar(&resultFile, "result", "", "")
-	flag.StringVar(&addr, "addr", "127.0.0.1:18080", "")
+	var dir, addr string
+	flag.StringVar(&dir, "dir", "", "")
+	flag.StringVar(&addr, "addr", "127.0.0.1:18234", "")
 	flag.Parse()
 	var mu sync.Mutex
-	served := false
-	total := 0
+	served := map[string]bool{}
+	sizes := map[string]int{}
 	http.ListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.URL.Path == "/health":
-			w.Write([]byte("ok"))
 		case r.Method == "POST" && r.URL.Path == "/api/v4/jobs/request":
-			if served {
-				w.WriteHeader(204)
+			files, _ := filepath.Glob(filepath.Join(dir, "release-*.json"))
+			sort.Strings(files)
+			for _, f := range files {
+				if served[f] {
+					continue
+				}
+				served[f] = true
+				data, _ := os.ReadFile(f)
+				appendFile(filepath.Join(dir, "served.log"), []byte(f+"\n"))
+				w.WriteHeader(201)
+				w.Write(data)
 				return
 			}
-			served = true
-			data, _ := os.ReadFile(jobFile)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(201)
-			w.Write(data)
+			w.WriteHeader(204)
 		case r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "/trace"):
-			appendFile(traceFile, body)
-			total += len(body)
+			id := idRe.FindStringSubmatch(r.URL.Path)[1]
+			appendFile(filepath.Join(dir, id+".trace"), body)
+			sizes[id] += len(body)
 			w.Header().Set("Job-Status", "running")
-			if total > 0 {
-				w.Header().Set("Range", fmt.Sprintf("0-%d", total-1))
-			}
+			w.Header().Set("Range", fmt.Sprintf("0-%d", sizes[id]-1))
 			w.WriteHeader(202)
-		case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v4/jobs/"):
-			os.WriteFile(resultFile, body, 0o644)
-			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"id":4023401}`))
+		case r.Method == "PUT" && idRe.MatchString(r.URL.Path):
+			id := idRe.FindStringSubmatch(r.URL.Path)[1]
+			appendFile(filepath.Join(dir, id+".put.log"), append(body, '\n'))
+			s := string(body)
+			if strings.Contains(s, `"state":"success"`) || strings.Contains(s, `"state":"failed"`) {
+				os.WriteFile(filepath.Join(dir, id+".final"), body, 0o644)
+			}
+			w.Write([]byte(`{"id":` + id + `}`))
 		default:
-			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte("{}"))
 		}
 	}))
 }
-'@
-$mockExe = "$Work\mockapi.exe"
-Push-Location $mockDir; & go build -o $mockExe . 2>&1 | ForEach-Object { Log "mock build: $_" }; Pop-Location
-if (-not (Test-Path $mockExe)) { Log 'VERDICT FAIL mock build failed'; exit 1 }
+'@ "$Work\mockapi.exe"
 
-# --- cases ------------------------------------------------------------------
-function ToUnix($p) { '/' + $p.Substring(0, 1).ToLowerInvariant() + $p.Substring(2).Replace('\', '/') }
+$mock = Start-Process -FilePath "$Work\mockapi.exe" -ArgumentList "-dir `"$state`" -addr 127.0.0.1:$port" -NoNewWindow -PassThru
+$null = $mock.Handle
+Log "mock pid=$($mock.Id)"
 
-# The reporter's job shape: taskkill by name, rm -rf the install dir, run an
-# installer through a generated .bat via cmd //c, check the result.
-function InstallerLines($installerWin, $installDirWin) {
-    $installDirUnix = ToUnix $installDirWin
-    return @(
-        ('INSTALL_DIR="' + $installDirUnix + '"'),
-        ('INSTALLER_WIN="' + $installerWin + '"'),
-        'echo "=== Removing any previous installation at $INSTALL_DIR ==="',
-        'cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true',
-        'rm -rf "$INSTALL_DIR" || echo "RM_FAILED $INSTALL_DIR"',
-        'INSTALL_BAT="${TMPDIR:-/tmp}/smoke-install-$$.bat"',
-        '{ printf ''@echo off\r\n''; printf ''"%s" /S /D=%s\r\n'' "$INSTALLER_WIN" "$(cygpath -w "$INSTALL_DIR")"; } > "$INSTALL_BAT"',
-        'cmd //c "$(cygpath -w "$INSTALL_BAT")"',
-        'rm -f "$INSTALL_BAT"',
-        '[ -f "$INSTALL_DIR/myapp.exe" ] || { echo "Installer did not produce $INSTALL_DIR/myapp.exe"; exit 1; }',
-        'echo "=== Installer produced $INSTALL_DIR/myapp.exe ==="'
-    )
+# --- runner via scheduled task, as the reporter runs it -------------------
+Set-Content -Path "$runnerDir\config.toml" -Encoding ascii -Value @"
+concurrent = 3
+check_interval = 0
+shutdown_timeout = 0
+listen_address = "127.0.0.1:9252"
+
+[session_server]
+  session_timeout = 1800
+
+[[runners]]
+  name = "windows-runner-01"
+  url = "http://127.0.0.1:$port"
+  id = 6
+  token = "glrt-mock-40234"
+  executor = "shell"
+  builds_dir = "/c/gitlab-runner/builds"
+  shell = "bash"
+  environment = [
+    "FF_GIT_URLS_WITHOUT_TOKENS=1",
+  ]
+  [runners.feature_flags]
+    FF_USE_WINDOWS_JOB_OBJECT = true
+    FF_USE_WINDOWS_LEGACY_PROCESS_STRATEGY = false
+"@
+$pwshExe = (Get-Command pwsh.exe).Source
+$taskArgs = "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -Command `"Set-Location -Path '$runnerDir'; & '$runnerDir\gitlab-runner.exe' run --config '$runnerDir\config.toml'`""
+Log "TASK action: $pwshExe $taskArgs"
+$action = New-ScheduledTaskAction -Execute $pwshExe -Argument $taskArgs
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+
+function RunnerProc { Get-CimInstance Win32_Process -Filter "Name='gitlab-runner.exe'" | Select-Object -First 1 }
+function TaskHostProc { Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" | Where-Object { $_.CommandLine -like '*gitlab-runner.exe*run --config*' } | Select-Object -First 1 }
+
+function StopRunner {
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Get-Process gitlab-runner -ErrorAction SilentlyContinue | ForEach-Object { & taskkill.exe /PID $_.Id /T /F 2>&1 | Out-Null }
+    $th = TaskHostProc
+    if ($th) { Stop-Process -Id $th.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 2
 }
 
-function CaseLines($case, $caseDir) {
-    $installDir = Join-Path $caseDir 'install'
-    $lines = @('echo "CASE_START case=' + $case + ' bash_pid=$$"')
-    switch ($case) {
-        'shape-trivial' {
-            # Reporter's minimal shape; the .bat runs a short synchronous exe.
-            $lines += @(
-                'cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true',
-                'INSTALL_BAT="${TMPDIR:-/tmp}/smoke-install-$$.bat"',
-                ('{ printf ''@echo off\r\n''; printf ''"%s" 1\r\n'' "' + $sleeper + '"; } > "$INSTALL_BAT"'),
-                'cmd //c "$(cygpath -w "$INSTALL_BAT")"',
-                'rm -f "$INSTALL_BAT"',
-                'echo "=== trivial install step done ==="'
-            )
-        }
-        'start-b-redirected' {
-            # A detached process whose own output is redirected to NUL.
-            $lines += @(
-                ('cmd //c "start /b ' + $sleeper + ' 60 >NUL 2>&1"'),
-                'echo "=== started detached process with output redirected to NUL ==="'
-            )
-        }
-        'nsis-plain' { $lines += InstallerLines $installers['plain'] $installDir }
-        'nsis-exec-launch' { $lines += InstallerLines $installers['exec'] $installDir }
-        'nsis-helper-then-kill' {
-            # Reporter's earlier variant: install, start the app, kill it by
-            # name, then confirm no bash/cmd/powershell child is left.
-            $lines += InstallerLines $installers['nsexec'] $installDir
-            $lines += @(
-                'echo "=== Starting installed MyApp ==="',
-                'cmd //c "start /b $(cygpath -w "$INSTALL_DIR/myapp.exe") 60 >NUL 2>&1"',
-                'sleep 3',
-                'cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true',
-                'echo "=== remaining script-related processes (tasklist) ==="',
-                'tasklist //FI "IMAGENAME eq myapp.exe" //NH',
-                'echo "=== script done ==="'
-            )
-        }
+function StartRunner([string] $exe, [string] $variant) {
+    StopRunner
+    Copy-Item -Force $exe "$runnerDir\gitlab-runner.exe"
+    Start-ScheduledTask -TaskName $taskName
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline -and -not (RunnerProc)) { Start-Sleep -Milliseconds 500 }
+    $rp = RunnerProc; $th = TaskHostProc
+    if (-not $rp) {
+        Log "RUNNER_START_FAILED variant=$variant task=$((Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult)"
+        # Show why, by running the same command in the foreground briefly.
+        $p = Start-Process -FilePath "$runnerDir\gitlab-runner.exe" -ArgumentList "run --config `"$runnerDir\config.toml`"" -WorkingDirectory $runnerDir -RedirectStandardOutput "$Work\runner-fg.out" -RedirectStandardError "$Work\runner-fg.err" -NoNewWindow -PassThru
+        Start-Sleep -Seconds 8; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        Get-Content "$Work\runner-fg.out", "$Work\runner-fg.err" -ErrorAction SilentlyContinue | Select-Object -Last 20 | ForEach-Object { Log "  fg: $_" }
+        return $false
     }
-    $lines += 'echo "PARENT_EXITING"'
-    return $lines
+    Log ('RUNNER variant={0} runner_pid={1} parent_pid={2} task_host_pid={3} session={4} in_any_job={5}' -f $variant, $rp.ProcessId, $rp.ParentProcessId, $th.ProcessId, $rp.SessionId, [JobProbe]::InAnyJob([int]$rp.ProcessId))
+    PipeHandles 'runner-idle' ([int]$rp.ProcessId)
+    return $true
 }
 
-$infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'tasklist.exe', 'conhost.exe', 'pwsh.exe', 'powershell.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'git.exe')
+# --- job scripts ------------------------------------------------------------
+# Setup only: put the installer and before_script.sh where the reporter's job
+# finds them (their job gets the installer from an earlier job's artifacts).
+$setupTemplate = @'
+mkdir -p windows-installer "$SCRIPTS_DIR"; cp "$(cygpath -u '@INSTALLER@')" windows-installer/MyApp-26.0.0-PREVIEW.exe; printf '#!/bin/bash\necho "before_script: bash=$BASH $(uname -sr)"\n' > "$SCRIPTS_DIR/before_script.sh"; chmod +x "$SCRIPTS_DIR/before_script.sh"
+'@
 
-function NewProcesses($since, [int[]]$exclude) {
+# The reporter's .gitlab-ci.yml script, verbatim.
+$reporterScript = @'
+MAJOR_VERSION="${CURRENT_VERSION%%.*}"
+INSTALL_DIR="/c/Program Files/MyApp ${MAJOR_VERSION}"
+EXE="$(find windows-installer -maxdepth 1 -iname 'MyApp-*.exe' -type f)"
+
+echo "=== Removing any previous installation at $INSTALL_DIR ==="
+cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
+sleep 2
+rm -rf "$INSTALL_DIR"
+
+# Install via a generated .bat so cmd //c only ever sees one simple argument
+# (the .bat's own path) - avoids MSYS2/git-bash mangling backslashes in an
+# inline multi-quote cmd.exe command line.
+echo "=== Silent-installing $EXE ==="
+WIN_EXE="$(cygpath -w "$EXE")"
+INSTALL_BAT="${TMPDIR:-/tmp}/smoke-install-$$.bat"
+{ printf '@echo off\r\n'; printf '"%s" /S\r\n' "$WIN_EXE"; } > "$INSTALL_BAT"
+cmd //c "$(cygpath -w "$INSTALL_BAT")"
+rm -f "$INSTALL_BAT"
+
+[ -f "$INSTALL_DIR/myapp.exe" ] || { echo "Installer did not produce $INSTALL_DIR/myapp.exe"; exit 1; }
+
+echo "=== Installer produced $INSTALL_DIR/myapp.exe ==="
+'@
+
+# The reporter's earlier variant: start the installed app, wait 15s, verify
+# it runs, kill it by name. Two ways to start it, as they tried.
+$launchCmdStart = @'
+echo "=== Starting installed MyApp ==="
+cmd //c start "" "$(cygpath -w "$INSTALL_DIR/myapp.exe")" 60
+sleep 15
+tasklist //FI "IMAGENAME eq myapp.exe" | grep -qi myapp.exe && echo "=== MyApp started successfully from the installed path ==="
+cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
+cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
+'@
+$launchStartProcess = @'
+echo "=== Starting installed MyApp ==="
+powershell.exe -NoProfile -Command "Start-Process -FilePath '$(cygpath -w "$INSTALL_DIR/myapp.exe")' -ArgumentList 60"
+sleep 15
+tasklist //FI "IMAGENAME eq myapp.exe" | grep -qi myapp.exe && echo "=== MyApp started successfully from the installed path ==="
+cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
+cmd //c "taskkill /F /T /IM myapp.exe /IM javaw.exe /IM java.exe" || true
+'@
+
+$cases = @(
+    @{ name = 'minimal-plain'; installer = 'plain'; extra = $null },
+    @{ name = 'minimal-nsis-exec'; installer = 'exec'; extra = $null },
+    @{ name = 'minimal-nsis-nsexec-helper'; installer = 'nsexec'; extra = $null },
+    @{ name = 'earlier-cmd-start'; installer = 'plain'; extra = $launchCmdStart },
+    @{ name = 'earlier-start-process'; installer = 'plain'; extra = $launchStartProcess },
+    @{ name = 'earlier-cmd-start-nsexec-helper'; installer = 'nsexec'; extra = $launchCmdStart }
+)
+
+$infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'conhost.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'gitlab-runner.exe', 'taskhostw.exe', 'sppsvc.exe', 'TiWorker.exe', 'TrustedInstaller.exe', 'WerFault.exe', 'msiexec.exe', 'Runner.Worker.exe', 'Runner.Listener.exe', 'node.exe')
+
+function Candidates($since) {
+    $th = TaskHostProc
+    $exclude = @($PID, $mock.Id)
+    if ($th) { $exclude += [int]$th.ProcessId }
+    $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+    if ($me) { $exclude += [int]$me.ParentProcessId }
     Get-CimInstance Win32_Process | Where-Object {
-        $_.CreationDate -gt $since -and ($exclude -notcontains [int]$_.ProcessId)
+        $_.CreationDate -gt $since -and ($exclude -notcontains [int]$_.ProcessId) -and ($infraNames -notcontains $_.Name)
     } | Sort-Object CreationDate -Descending
 }
 
-function Diagnose($case, $variant, $since, $runner, $mock) {
-    Log "DIAG case=$case variant=$variant runner_pid=$($runner.Id) still running at ${diagAt}s"
-    PipeHandles 'runner' $runner.Id
-    $all = Get-CimInstance Win32_Process
+function Diagnose([string] $case, [string] $variant, $since, [string] $finalFile) {
+    $rp = RunnerProc
+    Log ('DIAG case={0} variant={1} runner_pid={2}: no final job update {3}s after the script ended' -f $case, $variant, $rp.ProcessId, $diagAfter)
+    if ($rp) { PipeHandles 'runner' ([int]$rp.ProcessId) }
+    $all = @(Get-CimInstance Win32_Process)
     $byPid = @{}; foreach ($p in $all) { $byPid[[int]$p.ProcessId] = $p }
-    $script = @($all | Where-Object { @('bash.exe', 'cmd.exe', 'powershell.exe', 'sh.exe') -contains $_.Name -and $_.CreationDate -gt $since })
-    Log ("SCRIPT_SHELLS_ALIVE count={0} {1}" -f $script.Count, (($script | ForEach-Object { "$($_.Name):$($_.ProcessId)" }) -join ','))
-    $new = @(NewProcesses $since @($runner.Id, $mock.Id, $PID))
-    foreach ($p in $new) {
+    $shells = @($all | Where-Object { @('bash.exe', 'sh.exe', 'cmd.exe', 'powershell.exe') -contains $_.Name -and $_.CreationDate -gt $since })
+    Log ('SCRIPT_SHELLS_ALIVE count={0} {1}' -f $shells.Count, (($shells | ForEach-Object { '{0}:{1}' -f $_.Name, $_.ProcessId }) -join ','))
+    $cands = @(Candidates $since)
+    foreach ($p in $cands) {
         $parent = $byPid[[int]$p.ParentProcessId]
         $parentAlive = ($null -ne $parent -and $parent.CreationDate -le $p.CreationDate)
-        Log ("NEWPROC pid={0} name={1} ppid={2} parent_alive={3} parent_name={4} in_any_job={5} created={6:HH:mm:ss.fff} cmd={7}" -f $p.ProcessId, $p.Name, $p.ParentProcessId, $parentAlive, ($(if ($parentAlive) { $parent.Name } else { '-' })), [JobProbe]::InAnyJob([int]$p.ProcessId), $p.CreationDate, $p.CommandLine)
-        if ($infraNames -notcontains $p.Name) { PipeHandles "newproc:$($p.Name)" ([int]$p.ProcessId) }
+        $parentName = if ($parentAlive) { $parent.Name } else { '-' }
+        Log ('NEWPROC pid={0} name={1} ppid={2} parent_alive={3} parent_name={4} in_any_job={5} created={6:HH:mm:ss.fff} cmd={7}' -f $p.ProcessId, $p.Name, $p.ParentProcessId, $parentAlive, $parentName, [JobProbe]::InAnyJob([int]$p.ProcessId), $p.CreationDate, $p.CommandLine)
+        PipeHandles ('newproc-' + $p.Name) ([int]$p.ProcessId)
     }
-    Log ("BASELINE in_any_job mock={0} runner={1}" -f [JobProbe]::InAnyJob($mock.Id), [JobProbe]::InAnyJob($runner.Id))
-    foreach ($p in $new) {
-        if ($infraNames -contains $p.Name) { continue }
+    foreach ($p in $cands) {
         if (-not (Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue)) { continue }
-        Log "KILL_PROBE pid=$($p.ProcessId) name=$($p.Name)"
+        Log ('KILL_PROBE pid={0} name={1}' -f $p.ProcessId, $p.Name)
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
-        $deadline = (Get-Date).AddSeconds(6)
-        while ((Get-Date) -lt $deadline -and -not $runner.HasExited) {
-            # The runner exits once the job finishes (run-single --max-builds 1).
-            Start-Sleep -Milliseconds 200
-        }
-        if ($runner.HasExited) {
-            Log "UNBLOCKED_BY pid=$($p.ProcessId) name=$($p.Name) case=$case variant=$variant"
-            return "$($p.Name)"
+        $deadline = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $deadline -and -not (Test-Path $finalFile)) { Start-Sleep -Milliseconds 200 }
+        if (Test-Path $finalFile) {
+            Log ('UNBLOCKED_BY pid={0} name={1} case={2} variant={3}' -f $p.ProcessId, $p.Name, $case, $variant)
+            return $p.Name
         }
     }
-    Log "NOT_UNBLOCKED case=$case variant=$variant: killing every new non-infrastructure process did not end the step"
+    Log ('NOT_UNBLOCKED case={0} variant={1}: killing every new process did not let the job finish' -f $case, $variant)
     return 'none'
 }
 
-$results = @()
-$index = 0
-function RunCase($variant, $exe, $case) {
-    $script:index++
-    $caseDir = Join-Path $Work "case-$variant-$case"
-    New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
-    $lines = CaseLines $case $caseDir
+$script:jobSeq = 0
+function RunCase([string] $variant, $def) {
+    $script:jobSeq++
+    $id = 4023500 + $script:jobSeq
+    $case = $def.name
+    $setup = $setupTemplate.Replace('@INSTALLER@', $installers[$def.installer]).Trim()
+    $scriptItems = @($setup, './${SCRIPTS_DIR}/before_script.sh', $reporterScript)
+    if ($def.extra) { $scriptItems += $def.extra }
+    $scriptItems += 'echo "PARENT_EXITING"'
     $job = @{
-        id = 4023400 + $script:index; token = "mock-job-$($script:index)"; allow_git_fetch = $false
-        job_info = @{ name = "holder-$variant-$case"; stage = 'test'; project_id = 1; project_name = 'mock/holder' }
-        git_info = @{ repo_url = ''; ref = 'main'; sha = '0' * 40; before_sha = '0' * 40; ref_type = 'branch'; refspecs = @() }
+        id = $id; token = "mock-job-$id"; allow_git_fetch = $true
+        job_info = @{ name = 'Smoke Test Windows Installer'; stage = 'build_installer'; project_id = 1; project_name = 'myapp' }
+        git_info = @{
+            repo_url = 'https://gitlab.com/gitlab-org/ci-cd/gitlab-runner-pipeline-tests/gitlab-test.git'
+            ref = 'main'; sha = '69b18e5ed3610cf646119c3e38f462c64ec462b7'; before_sha = '1ea27a9695f80d7816d9e8ce025d9b2df83d0dd7'
+            ref_type = 'branch'; refspecs = @('+refs/heads/*:refs/origin/heads/*', '+refs/tags/*:refs/tags/*'); depth = 20
+        }
         runner_info = @{ timeout = 600 }
         variables = @(
-            @{ key = 'FF_USE_WINDOWS_JOB_OBJECT'; value = 'true'; public = $true; masked = $false },
-            @{ key = 'GIT_STRATEGY'; value = 'none'; public = $true; masked = $false }
+            @{ key = 'CURRENT_VERSION'; value = '26.0.0-PREVIEW'; public = $true; masked = $false },
+            @{ key = 'SCRIPTS_DIR'; value = 'ci-scripts'; public = $true; masked = $false },
+            @{ key = 'CI_PROJECT_PATH'; value = 'group/myapp'; public = $true; masked = $false }
         )
-        steps = @(@{ name = 'script'; script = @($lines); timeout = 600; when = 'on_success'; allow_failure = $false })
+        steps = @(@{ name = 'script'; script = $scriptItems; timeout = 600; when = 'on_success'; allow_failure = $true })
         image = @{ name = '' }; services = @(); artifacts = @(); cache = @(); dependencies = @(); hooks = @(); features = @{}
     }
-    $jobFile = "$caseDir\job.json"; $traceFile = "$caseDir\trace.log"; $resultFile = "$caseDir\result.json"
-    $job | ConvertTo-Json -Depth 12 | Set-Content -Path $jobFile -Encoding ascii
-    $port = 18100 + $script:index
-    $mock = Start-Process -FilePath $mockExe -ArgumentList "-addr 127.0.0.1:$port -job `"$jobFile`" -trace `"$traceFile`" -result `"$resultFile`"" -NoNewWindow -PassThru
-    $null = $mock.Handle
-    Start-Sleep -Milliseconds 500
-    $env:PATH = "$bashDir;C:\Program Files\Git\usr\bin;$env:PATH"
-    $env:FF_USE_WINDOWS_JOB_OBJECT = 'true'
-    $buildsRel = "case-builds/$variant-$case"
-    $runnerArgs = "run-single --url http://127.0.0.1:$port --token mock-runner-$($script:index) --executor shell --shell bash --builds-dir `"$buildsRel`" --cache-dir `"$buildsRel-cache`" --max-builds 1 --wait-timeout 10"
-    Log "CASE variant=$variant case=$case port=$port"
+    $finalFile = Join-Path $state "$id.final"
+    $traceFile = Join-Path $state "$id.trace"
     $since = Get-Date
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $runner = Start-Process -FilePath $exe -ArgumentList $runnerArgs -WorkingDirectory $Work -RedirectStandardOutput "$caseDir\runner.out.log" -RedirectStandardError "$caseDir\runner.err.log" -NoNewWindow -PassThru
-    $null = $runner.Handle
-    $holder = '-'; $watchdog = $false; $diagDone = $false
-    while (-not $runner.HasExited) {
-        if (-not $diagDone -and $sw.Elapsed.TotalSeconds -ge $diagAt) {
-            $diagDone = $true
-            $holder = Diagnose $case $variant $since $runner $mock
-        }
-        if ($sw.Elapsed.TotalSeconds -ge $watchdogAt) {
-            $watchdog = $true
-            Log "WATCHDOG case=$case variant=$variant"
-            & taskkill.exe /PID $runner.Id /T /F 2>&1 | Out-Null
-            break
-        }
+    Log "CASE variant=$variant case=$case job=$id"
+    $job | ConvertTo-Json -Depth 12 | Set-Content -Path (Join-Path $state "pending-$id.json") -Encoding ascii
+    Move-Item (Join-Path $state "pending-$id.json") (Join-Path $state ('release-{0:D8}.json' -f $id))
+
+    # Wait for the script's last line (or a final update, if it failed early).
+    $endedAt = $null
+    $deadline = (Get-Date).AddSeconds(180)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path $finalFile) { break }
+        if ((Test-Path $traceFile) -and (Select-String -Path $traceFile -Pattern 'PARENT_EXITING' -SimpleMatch -Quiet)) { $endedAt = Get-Date; break }
         Start-Sleep -Milliseconds 250
     }
-    $runner.WaitForExit(); $sw.Stop()
-    $hung = $diagDone
-    # Clean up anything the case left, then try the install dir: Windows
-    # refuses to delete files a live process has open or is running from.
-    $left = @(NewProcesses $since @($mock.Id, $PID) | Where-Object { $infraNames -notcontains $_.Name })
-    Log ("LEFTOVER_PROCESSES count={0} {1}" -f $left.Count, (($left | ForEach-Object { "$($_.Name):$($_.ProcessId)" }) -join ','))
-    $installDir = Join-Path $caseDir 'install'
-    if ($left.Count -gt 0 -and (Test-Path $installDir)) {
-        try { Remove-Item -Recurse -Force $installDir -ErrorAction Stop; Log 'DELETE_WHILE_RUNNING install dir removed' }
-        catch { Log "DELETE_WHILE_RUNNING failed (expected on Windows): $($_.Exception.Message)" }
+    $holder = '-'; $hung = $false; $restart = $false
+    if (-not (Test-Path $finalFile)) {
+        if (-not $endedAt) {
+            Log "CASE_TIMEOUT case=$case variant=${variant}: script did not reach its last line in 180s"
+            $restart = $true
+        } else {
+            while (((Get-Date) - $endedAt).TotalSeconds -lt $diagAfter -and -not (Test-Path $finalFile)) { Start-Sleep -Milliseconds 250 }
+            if (-not (Test-Path $finalFile)) {
+                $hung = $true
+                $holder = Diagnose $case $variant $since $finalFile
+                if ($holder -eq 'none') { $restart = $true }
+            }
+        }
+    }
+    $endToFinal = if ($endedAt -and (Test-Path $finalFile)) { [Math]::Round(((Get-Item $finalFile).LastWriteTime - $endedAt).TotalSeconds, 1) } else { '' }
+
+    # Anything the case left running, and whether the install dir can be
+    # deleted while it runs (Windows refuses for open or running files).
+    Start-Sleep -Seconds 1
+    $left = @(Candidates $since)
+    Log ('LEFTOVER_PROCESSES case={0} variant={1} count={2} {3}' -f $case, $variant, $left.Count, (($left | ForEach-Object { '{0}:{1}' -f $_.Name, $_.ProcessId }) -join ','))
+    if ($left.Count -gt 0 -and (Test-Path $installDirWin)) {
+        try { Remove-Item -Recurse -Force $installDirWin -ErrorAction Stop; Log 'DELETE_WHILE_RUNNING install dir removed' }
+        catch { Log "DELETE_WHILE_RUNNING failed: $($_.Exception.Message)" }
     }
     $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    if (-not $mock.HasExited) { Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue }
-    $trace = if (Test-Path $traceFile) { Get-Content $traceFile -Raw } else { '' }
-    ($trace -split "`n") | Where-Object { $_ -match 'CASE_START|===|RM_FAILED|PARENT_EXITING|INFO:|SUCCESS|ERROR|WARNING|Job succeeded|Job failed' } | Select-Object -First 25 | ForEach-Object { Log "  trace: $($_.Trim())" }
-    $state = ''; $exitCode = ''
-    if (Test-Path $resultFile) { try { $r = Get-Content $resultFile -Raw | ConvertFrom-Json; $state = $r.state; $exitCode = $r.exit_code } catch {} }
-    $res = [pscustomobject]@{ variant = $variant; case = $case; seconds = [Math]::Round($sw.Elapsed.TotalSeconds, 1); hung_at_diag = $hung; unblocked_by = $holder; watchdog = $watchdog; state = $state; exit_code = $exitCode; leftover = $left.Count }
-    Log ("RESULT variant={0} case={1} seconds={2} hung_at_{3}s={4} unblocked_by={5} watchdog={6} state={7} exit_code={8} leftover={9}" -f $res.variant, $res.case, $res.seconds, $diagAt, $res.hung_at_diag, $res.unblocked_by, $res.watchdog, $res.state, $res.exit_code, $res.leftover)
-    return $res
+
+    if (Test-Path $traceFile) {
+        (Get-Content $traceFile -Raw) -split "`n" | Where-Object { $_ -match '===|before_script:|Installer did not|SUCCESS:|ERROR|WARNING|Job succeeded|Job failed|PARENT_EXITING|Fetching|Checking out' } | Select-Object -First 30 | ForEach-Object { Log ("  trace: " + ($_ -replace '\x1b\[[0-9;]*[mK]', '').Trim()) }
+    }
+    $stateText = ''; $exitCode = ''
+    if (Test-Path $finalFile) { try { $r = Get-Content $finalFile -Raw | ConvertFrom-Json; $stateText = $r.state; $exitCode = $r.exit_code } catch {} }
+    Log ('RESULT variant={0} case={1} hung_{2}s={3} unblocked_by={4} end_to_final_s={5} state={6} exit_code={7} leftover={8}' -f $variant, $case, $diagAfter, $hung, $holder, $endToFinal, $stateText, $exitCode, $left.Count)
+    if ($restart) { Log 'restarting runner after unresolved case'; $null = StartRunner $script:currentExe $variant }
+    return [pscustomobject]@{ variant = $variant; case = $case; hung = $hung; unblocked_by = $holder; end_to_final_s = $endToFinal; state = $stateText; exit_code = $exitCode; leftover = $left.Count }
 }
 
-$preCases = @('shape-trivial', 'start-b-redirected')
-if ($installers.Count -eq 3) { $preCases += @('nsis-plain', 'nsis-exec-launch', 'nsis-helper-then-kill') }
-foreach ($c in $preCases) { $results += RunCase 'pre' $PreExe $c }
-if ($PostExe) {
-    $postCases = @('start-b-redirected')
-    if ($installers.Count -eq 3) { $postCases += 'nsis-helper-then-kill' }
-    foreach ($c in $postCases) { $results += RunCase 'post' $PostExe $c }
+$results = @()
+foreach ($v in @(@{ name = 'pre'; exe = $PreExe }, @{ name = 'post'; exe = $PostExe })) {
+    $script:currentExe = $v.exe
+    if (-not (StartRunner $v.exe $v.name)) { continue }
+    foreach ($def in $cases) { $results += RunCase $v.name $def }
 }
+StopRunner
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+Stop-Process -Id $mock.Id -Force -ErrorAction SilentlyContinue
 Log 'SUMMARY'
-$results | Format-Table -AutoSize | Out-String -Width 200 | ForEach-Object { Write-Host $_ }
+$results | Format-Table -AutoSize | Out-String -Width 220 | ForEach-Object { Write-Host $_ }
+if ($results.Count -eq 0) { exit 1 }

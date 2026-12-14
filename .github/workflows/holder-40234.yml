@@ -18,12 +18,20 @@ jobs:
   holder:
     name: Pipe holder (windows-2022)
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       GOTOOLCHAIN: local
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v6
+
+      - name: Parse harness
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path repro/40234-holder.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Host "line $($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          Write-Host 'PARSE_OK'
 
       - name: Clone runner
         shell: pwsh
@@ -70,10 +78,10 @@ jobs:
 
       - name: Run holder cases
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: |
           & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" 2>&1 | Tee-Object -FilePath holder.log
-          exit 0
+          exit $LASTEXITCODE
 
       - name: Summary
         if: always()
@@ -82,7 +90,7 @@ jobs:
           if (Test-Path holder.log) {
             '## #40234 pipe holder' | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
-            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
+            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER|RUNNER|TASK action|CASE_TIMEOUT' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
             '```' | Add-Content $env:GITHUB_STEP_SUMMARY
           }
 
@@ -92,7 +100,6 @@ jobs:
           name: holder-40234
           path: |
             holder.log
-            holder-work/case-*/trace.log
-            holder-work/case-*/runner.*.log
-            holder-work/case-*/job.json
+            holder-work/mock-state/**
+            holder-work/runner-fg.*
           retention-days: 14
