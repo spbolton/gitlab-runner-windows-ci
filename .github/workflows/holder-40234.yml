@@ -1,0 +1,98 @@
+name: holder-40234
+
+# gitlab-runner #40234: find which process holds the job's output pipe when
+# step_script hangs on the Windows shell executor with Git Bash. See
+# repro/40234-holder.ps1. pre = upstream main before !8187 (a792f0a3),
+# post = !8187 head (f1db2f33).
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: holder-40234
+  cancel-in-progress: false
+
+jobs:
+  holder:
+    name: Pipe holder (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Clone runner
+        shell: pwsh
+        run: |
+          git clone --branch 40234-shell-executor-wait-delay https://gitlab.com/gitlab-community/gitlab-org/gitlab-runner.git runner-src --shallow-since=2026-12-10
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $post = (git -C runner-src rev-parse HEAD).Trim()
+          Write-Host "post HEAD: $post"
+          if (-not $post.StartsWith('f1db2f33')) { throw "Unexpected post HEAD $post" }
+          git -C runner-src cat-file -e a792f0a3c
+          if ($LASTEXITCODE -ne 0) { throw 'pre commit a792f0a3c not in clone' }
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: runner-src/go.mod
+          cache-dependency-path: runner-src/go.sum
+
+      - name: Build pre and post runners
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Push-Location runner-src
+          go build -trimpath -o ..\bin\gitlab-runner-post.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'post build failed' }
+          git checkout --detach a792f0a3c
+          go build -trimpath -o ..\bin\gitlab-runner-pre.exe .
+          if ($LASTEXITCODE -ne 0) { throw 'pre build failed' }
+          Pop-Location
+          Get-ChildItem bin | ForEach-Object { Write-Host "$($_.Name) $($_.Length)" }
+
+      - name: Find or install NSIS
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $cands = @('C:\Program Files (x86)\NSIS\makensis.exe', 'C:\Program Files\NSIS\makensis.exe')
+          $found = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            choco install nsis -y --no-progress | Select-Object -Last 3
+            $found = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          Write-Host "makensis: $found"
+          "MAKENSIS=$found" | Add-Content $env:GITHUB_ENV
+
+      - name: Run holder cases
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" 2>&1 | Tee-Object -FilePath holder.log
+          exit 0
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path holder.log) {
+            '## #40234 pipe holder' | Add-Content $env:GITHUB_STEP_SUMMARY
+            '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+            Select-String -Path holder.log -Pattern 'RESULT|UNBLOCKED|NOT_UNBLOCKED|SCRIPT_SHELLS_ALIVE|DELETE_WHILE_RUNNING|INSTALLER' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
+            '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: holder-40234
+          path: |
+            holder.log
+            holder-work/case-*/trace.log
+            holder-work/case-*/runner.*.log
+            holder-work/case-*/job.json
+          retention-days: 14
