@@ -72,9 +72,10 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) error {
 
 // shellWaitDelay bounds how long Run waits for output after the script
 // exits, when a background process has inherited the output pipes and holds
-// them open. Without a bound the job hangs until it times out. On Unix the
-// script's process group is then killed, as the timeout would have done.
-// Same value as functions/script_legacy gracefulExitDelay.
+// them open. Without a bound the job hangs until it times out. When it
+// expires, the script's process group (Unix) or job object (Windows, when
+// enabled) is ended, as the timeout would have done. Same value as
+// functions/script_legacy gracefulExitDelay.
 const shellWaitDelay = 5 * time.Second
 
 func (s *executor) Run(cmd common.ExecutorCommand) error {
@@ -119,7 +120,8 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		if errors.Is(waitErr, exec.ErrWaitDelay) {
 			s.BuildLogger.Warningln(fmt.Sprintf(
 				"A background process kept the job output open %s after the script exited; stopped waiting for it. "+
-					"Redirect the output of background processes, for example: command > command.log 2>&1 &",
+					"Wait for background processes before the script ends, or start them with their output "+
+					"redirected, for example: command > command.log 2>&1 &",
 				shellWaitDelay))
 			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
 		}

@@ -324,7 +324,7 @@ func TestExecutor_Prepare_MakesPathsAbsolute(t *testing.T) {
 func processStateWithExitCode(t *testing.T, code int) *os.ProcessState {
 	t.Helper()
 
-	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessExitCode")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcessExitCode$")
 	cmd.Env = append(os.Environ(), fmt.Sprintf("GO_HELPER_EXIT_CODE=%d", code))
 	_ = cmd.Run()
 	require.NotNil(t, cmd.ProcessState)

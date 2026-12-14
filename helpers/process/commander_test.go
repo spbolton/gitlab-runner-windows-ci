@@ -6,6 +6,9 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +23,7 @@ func TestNewOSCmdWaitDelay(t *testing.T) {
 	var stdout bytes.Buffer
 
 	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelay$", "--", "parent"}, CommandOptions{
-		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
+		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "GO_HELPER_PID_FILE="+helperPIDFile(t)),
 		Stdout:    &stdout,
 		Stderr:    &stdout,
 		WaitDelay: 500 * time.Millisecond,
@@ -37,7 +40,7 @@ func TestNewOSCmdWaitDelay(t *testing.T) {
 func TestNewOSCmdWaitDelayNonZeroParent(t *testing.T) {
 	var stdout bytes.Buffer
 	cmd := NewOSCmd(os.Args[0], []string{"-test.run=^TestHelperProcessWaitDelay$", "--", "parent-fail"}, CommandOptions{
-		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1"),
+		Env:       append(os.Environ(), "GO_WANT_HELPER_PROCESS=1", "GO_HELPER_PID_FILE="+helperPIDFile(t)),
 		Stdout:    &stdout,
 		Stderr:    &stdout,
 		WaitDelay: 500 * time.Millisecond,
@@ -77,6 +80,55 @@ func TestHelperProcessWaitDelay(t *testing.T) {
 		}
 		os.Exit(0)
 	case "grandchild":
+		writeHelperPID()
 		time.Sleep(10 * time.Second)
 	}
+}
+
+// helperPIDFile returns a file for a helper's descendant to write its PID
+// to, and stops the descendant when the test ends, so that it does not
+// outlive the test where no process group or job object ends it (Windows
+// without a job object). A running test binary cannot be removed on
+// Windows.
+func helperPIDFile(t *testing.T) string {
+	t.Helper()
+
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Cleanup(func() {
+		if p, err := findHelperDescendant(pidFile); err == nil {
+			_ = p.Kill()
+			_, _ = p.Wait()
+		}
+	})
+
+	return pidFile
+}
+
+// writeHelperPID is called by a helper's descendant to record its PID. The
+// rename makes the file appear only once it is complete.
+func writeHelperPID() {
+	pidFile := os.Getenv("GO_HELPER_PID_FILE")
+	if pidFile == "" {
+		return
+	}
+
+	tmp := pidFile + ".tmp"
+	if os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600) == nil {
+		_ = os.Rename(tmp, pidFile)
+	}
+}
+
+// findHelperDescendant returns the descendant whose PID is in pidFile.
+func findHelperDescendant(pidFile string) (*os.Process, error) {
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		return nil, err
+	}
+
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		return nil, err
+	}
+
+	return os.FindProcess(pid)
 }
