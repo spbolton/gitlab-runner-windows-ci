@@ -57,6 +57,10 @@ func (c *osCmd) Process() *os.Process {
 	return c.internal.Process
 }
 
+func (c *osCmd) ProcessState() *os.ProcessState {
+	return c.internal.ProcessState
+}
+
 func newOSCmd(c *exec.Cmd, options CommandOptions) Commander {
 	return &osCmd{
 		internal: c,

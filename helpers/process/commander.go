@@ -11,6 +11,7 @@ type Commander interface {
 	Start() error
 	Wait() error
 	Process() *os.Process
+	ProcessState() *os.ProcessState
 }
 
 type CommandOptions struct {
@@ -25,6 +26,10 @@ type CommandOptions struct {
 
 	GracefulKillTimeout time.Duration
 	ForceKillTimeout    time.Duration
+	// WaitDelay bounds how long Wait may block after the process has exited
+	// while copying output from pipes still held open by descendant processes.
+	// Zero disables the bound. See exec.Cmd.WaitDelay.
+	WaitDelay time.Duration
 
 	UseWindowsJobObject bool
 }
@@ -38,6 +43,7 @@ func NewOSCmd(executable string, args []string, options CommandOptions) Commande
 	c.Stdin = options.Stdin
 	c.Stdout = options.Stdout
 	c.Stderr = options.Stderr
+	c.WaitDelay = options.WaitDelay
 
 	return newOSCmd(c, options)
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
@@ -83,6 +84,7 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		Stdout:              stdout,
 		Stderr:              stderr,
 		UseWindowsJobObject: s.Build.IsFeatureFlagOn(featureflags.UseWindowsJobObject),
+		WaitDelay:           5 * time.Second,
 	}
 
 	args := s.BuildShell.Arguments
@@ -107,6 +109,12 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 	waitCh := make(chan error, 1)
 	go func() {
 		waitErr := c.Wait()
+		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
+			if waitErr == nil {
+				s.BuildLogger.Warningln("WARNING: a descendant process held the output pipes open after the process exited; continuing")
+			}
+		}
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
 			// ExitCode is normalized for API and allow_failure matching.
@@ -207,5 +215,24 @@ func NewProvider(runnerCommandPath string) common.ExecutorProvider {
 			DefaultShellName: options.Shell.Shell,
 		},
 		stepRunner: stepRunner,
+	}
+}
+
+// normalizeWaitDelayError maps exec.ErrWaitDelay to success only when the
+// process itself exited with code 0, mirroring functions/script_legacy
+// normalizeExitError. Otherwise it returns a script failure carrying the
+// normalised exit code.
+func normalizeWaitDelayError(err error, ps *os.ProcessState) error {
+	if ps != nil && ps.ExitCode() == 0 {
+		return nil
+	}
+	exitCode := 1
+	if ps != nil {
+		exitCode = common.NormalizeExitCode(ps.ExitCode())
+	}
+	return &common.BuildError{
+		Inner:         err,
+		ExitCode:      exitCode,
+		FailureReason: common.ScriptFailure,
 	}
 }

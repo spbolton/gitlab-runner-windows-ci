@@ -84,6 +84,54 @@ func (_c *MockCommander_Process_Call) RunAndReturn(run func() *os.Process) *Mock
 	return _c
 }
 
+// ProcessState provides a mock function for the type MockCommander
+func (_mock *MockCommander) ProcessState() *os.ProcessState {
+	ret := _mock.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for ProcessState")
+	}
+
+	var r0 *os.ProcessState
+	if returnFunc, ok := ret.Get(0).(func() *os.ProcessState); ok {
+		r0 = returnFunc()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*os.ProcessState)
+		}
+	}
+
+	return r0
+}
+
+// MockCommander_ProcessState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ProcessState'
+type MockCommander_ProcessState_Call struct {
+	*mock.Call
+}
+
+// ProcessState is a helper method to define mock.On call
+//   - None
+func (_e *MockCommander_Expecter) ProcessState() *MockCommander_ProcessState_Call {
+	return &MockCommander_ProcessState_Call{Call: _e.mock.On("ProcessState")}
+}
+
+func (_c *MockCommander_ProcessState_Call) Run(run func()) *MockCommander_ProcessState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockCommander_ProcessState_Call) Return(_a0 *os.ProcessState) *MockCommander_ProcessState_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCommander_ProcessState_Call) RunAndReturn(run func() *os.ProcessState) *MockCommander_ProcessState_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Start provides a mock function for the type MockCommander
 func (_mock *MockCommander) Start() error {
 	ret := _mock.Called()

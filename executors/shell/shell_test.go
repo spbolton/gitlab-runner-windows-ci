@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -27,12 +28,49 @@ func TestExecutor_Run(t *testing.T) {
 	var testErr = errors.New("test error")
 	var exitErr = &exec.ExitError{}
 
+	exitZeroState := processStateWithExitCode(t, 0)
+	exitThreeState := processStateWithExitCode(t, 3)
+
 	tests := map[string]struct {
 		commanderAssertions     func(*process.MockCommander, chan struct{})
 		processKillerAssertions func(*process.MockKillWaiter, chan struct{})
 		cancelJob               bool
 		expectedErr             error
 	}{
+		"wait delay expired after successful exit": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("ProcessState").Return(exitZeroState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+		},
+		"wait delay expired after non-zero exit": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("ProcessState").Return(exitThreeState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+			expectedErr: &common.BuildError{
+				Inner:         exec.ErrWaitDelay,
+				ExitCode:      common.NormalizeExitCode(3),
+				FailureReason: common.ScriptFailure,
+			},
+		},
+		"wait delay expired without process state": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("ProcessState").Return(nil).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+			expectedErr: &common.BuildError{
+				Inner:         exec.ErrWaitDelay,
+				ExitCode:      1,
+				FailureReason: common.ScriptFailure,
+			},
+		},
 		"canceled job uses new process termination": {
 			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
 				mCmd.On("Start").Return(nil).Once()
@@ -273,4 +311,27 @@ func TestExecutor_Prepare_MakesPathsAbsolute(t *testing.T) {
 			})
 		})
 	}
+}
+
+func processStateWithExitCode(t *testing.T, code int) *os.ProcessState {
+	t.Helper()
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessExitCode")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("GO_HELPER_EXIT_CODE=%d", code))
+	_ = cmd.Run()
+	require.NotNil(t, cmd.ProcessState)
+	require.Equal(t, code, cmd.ProcessState.ExitCode())
+
+	return cmd.ProcessState
+}
+
+func TestHelperProcessExitCode(t *testing.T) {
+	code := os.Getenv("GO_HELPER_EXIT_CODE")
+	if code == "" {
+		return
+	}
+
+	exitCode, err := strconv.Atoi(code)
+	require.NoError(t, err)
+	os.Exit(exitCode)
 }
