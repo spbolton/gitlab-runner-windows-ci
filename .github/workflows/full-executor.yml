@@ -57,6 +57,15 @@ jobs:
             Invoke-WebRequest -Uri "$base/$f" -OutFile "repro/$f"
             Write-Host "$f $((Get-FileHash "repro/$f" -Algorithm SHA256).Hash)"
           }
+          # run-single at 526d844b/d93af84b does not define --check-interval
+          # (run #1: FATAL: flag provided but not defined: -check-interval);
+          # strip it from the pinned script, asserting the patch applied.
+          $script = Get-Content repro/full-executor.ps1 -Raw
+          if ($script -notmatch ' --check-interval 1') { throw 'check-interval patch target not found' }
+          $script = $script -replace ' --check-interval 1', ''
+          Set-Content repro/full-executor.ps1 -Value $script -NoNewline
+          Write-Host 'Patched out --check-interval 1 (unsupported by run-single)'
+          Select-String -Path repro/full-executor.ps1 -Pattern 'run-single' | ForEach-Object { Write-Host $_.Line.Trim() }
 
       - name: Verify Git Bash and toolchain
         shell: pwsh
