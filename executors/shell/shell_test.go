@@ -48,13 +48,12 @@ func TestExecutor_Run(t *testing.T) {
 		"wait delay expired after non-zero exit": {
 			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
 				mCmd.On("Start").Return(nil).Once()
-				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("Wait").Return(errors.Join(&exec.ExitError{ProcessState: exitThreeState}, exec.ErrWaitDelay)).Once()
 				mCmd.On("ProcessState").Return(exitThreeState).Once()
 			},
 			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
 			expectedErr: &common.BuildError{
-				Inner:         exec.ErrWaitDelay,
-				ExitCode:      common.NormalizeExitCode(3),
+				ExitCode:      3,
 				FailureReason: common.ScriptFailure,
 			},
 		},
@@ -121,7 +120,7 @@ func TestExecutor_Run(t *testing.T) {
 			},
 			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
 			cancelJob:               false,
-			expectedErr:             &common.BuildError{FailureReason: common.ScriptFailure},
+			expectedErr:             &common.BuildError{FailureReason: common.ScriptFailure, ExitCode: -1},
 		},
 	}
 
@@ -162,7 +161,11 @@ func TestExecutor_Run(t *testing.T) {
 
 				err := executor.Run(cmd)
 				assert.ErrorIs(t, err, tt.expectedErr)
-				if expectedBuildErr, ok := tt.expectedErr.(*common.BuildError); ok {
+
+				// BuildError.Is compares only FailureReason, so check the
+				// exit code explicitly.
+				var expectedBuildErr *common.BuildError
+				if errors.As(tt.expectedErr, &expectedBuildErr) {
 					var buildErr *common.BuildError
 					require.ErrorAs(t, err, &buildErr)
 					assert.Equal(t, expectedBuildErr.ExitCode, buildErr.ExitCode)

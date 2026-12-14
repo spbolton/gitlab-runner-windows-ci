@@ -28,11 +28,12 @@ type CommandOptions struct {
 	ForceKillTimeout    time.Duration
 	// WaitDelay bounds how long Wait may block after the process has exited
 	// while copying output from pipes still held open by descendant processes.
-	// Zero disables the bound. See exec.Cmd.WaitDelay. When the bound
-	// expires, Wait kills the process group on Unix and closes the job
-	// object on Windows, so pipe-holding descendants do not outlive
-	// the command. Descendants that leave the group/job (setsid or
-	// breakaway) cannot be reached that way; Wait is still bounded.
+	// Zero disables the bound. See exec.Cmd.WaitDelay. On Unix, when the
+	// bound expires, Wait kills the process group whatever the exit status
+	// and returns an error matching exec.ErrWaitDelay. On Windows the job
+	// object, when enabled, is closed after Wait. Descendants that leave
+	// the group or job (setsid, breakaway) cannot be reached that way;
+	// Wait is still bounded.
 	WaitDelay time.Duration
 
 	UseWindowsJobObject bool

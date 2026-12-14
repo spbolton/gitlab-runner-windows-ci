@@ -70,6 +70,13 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) error {
 	return nil
 }
 
+// shellWaitDelay bounds how long Run waits for output after the script
+// exits, when a background process has inherited the output pipes and holds
+// them open. Without a bound the job hangs until it times out. On Unix the
+// script's process group is then killed, as the timeout would have done.
+// Same value as functions/script_legacy gracefulExitDelay.
+const shellWaitDelay = 5 * time.Second
+
 func (s *executor) Run(cmd common.ExecutorCommand) error {
 	s.BuildLogger.Debugln("Using new shell command execution")
 
@@ -84,7 +91,7 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		Stdout:              stdout,
 		Stderr:              stderr,
 		UseWindowsJobObject: s.Build.IsFeatureFlagOn(featureflags.UseWindowsJobObject),
-		WaitDelay:           5 * time.Second,
+		WaitDelay:           shellWaitDelay,
 	}
 
 	args := s.BuildShell.Arguments
@@ -110,10 +117,11 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 	go func() {
 		waitErr := c.Wait()
 		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			s.BuildLogger.Warningln(fmt.Sprintf(
+				"A background process kept the job output open %s after the script exited; stopped waiting for it. "+
+					"Redirect the output of background processes, for example: command > command.log 2>&1 &",
+				shellWaitDelay))
 			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
-			if waitErr == nil {
-				s.BuildLogger.Warningln("a descendant process held the output pipes open after the process exited; continuing")
-			}
 		}
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
@@ -218,14 +226,23 @@ func NewProvider(runnerCommandPath string) common.ExecutorProvider {
 	}
 }
 
-// normalizeWaitDelayError maps exec.ErrWaitDelay to success only when the
-// process itself exited with code 0, mirroring functions/script_legacy
-// normalizeExitError. Otherwise it returns a script failure carrying the
-// normalised exit code.
+// normalizeWaitDelayError handles a Wait that stopped waiting for output
+// pipes still held by a background process after the script exited. The
+// script's own exit status decides the result, as in functions/script_legacy
+// normalizeExitError: exit 0 is success. For a non-zero or signal exit the
+// *exec.ExitError alone is returned, for the handling that follows, so the
+// job fails with the same message as it would without the delay; the warning
+// logged by Run already explains the delay.
 func normalizeWaitDelayError(err error, ps *os.ProcessState) error {
 	if ps != nil && ps.ExitCode() == 0 {
 		return nil
 	}
+
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr
+	}
+
 	exitCode := 1
 	if ps != nil {
 		exitCode = common.NormalizeExitCode(ps.ExitCode())
