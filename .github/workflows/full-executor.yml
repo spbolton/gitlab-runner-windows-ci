@@ -63,9 +63,14 @@ jobs:
           $script = Get-Content repro/full-executor.ps1 -Raw
           if ($script -notmatch ' --check-interval 1') { throw 'check-interval patch target not found' }
           $script = $script -replace ' --check-interval 1', ''
+          # Mock payload: hooks must be an array (spec.Hooks), not an object
+          # (run #2: cannot unmarshal object into Job.hooks of type spec.Hooks;
+          # the runner never received a job and exited after 10s).
+          if ($script -notmatch 'hooks = @\{\}') { throw 'hooks patch target not found' }
+          $script = $script -replace 'hooks = @\{\}', 'hooks = @()'
           Set-Content repro/full-executor.ps1 -Value $script -NoNewline
-          Write-Host 'Patched out --check-interval 1 (unsupported by run-single)'
-          Select-String -Path repro/full-executor.ps1 -Pattern 'run-single' | ForEach-Object { Write-Host $_.Line.Trim() }
+          Write-Host 'Patched out --check-interval 1; hooks = @()'
+          Select-String -Path repro/full-executor.ps1 -Pattern 'run-single|hooks =' | ForEach-Object { Write-Host $_.Line.Trim() }
 
       - name: Verify Git Bash and toolchain
         shell: pwsh
