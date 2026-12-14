@@ -1,0 +1,98 @@
+name: full-executor-40234
+
+# Full-executor proof for gitlab-runner #40234 on windows-2022.
+# Adapts the committed GitLab repro scripts (pinned below) instead of
+# repro/full-executor-entry.ps1, which re-downloads Go and would defeat
+# the Go module cache; full-executor.ps1 itself clones, builds post/pre,
+# mocks the GitLab API and runs run-single (shell executor, Git Bash).
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-executor-40234
+  cancel-in-progress: false
+
+jobs:
+  full-executor:
+    name: Full executor proof (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      GOTOOLCHAIN: local
+      FF_USE_WINDOWS_JOB_OBJECT: "true"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Clone runner post/pre (provenance, go.mod/go.sum)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          git clone --depth 2 --branch 40234-shell-executor-wait-delay https://gitlab.com/gitlab-community/gitlab-org/gitlab-runner.git runner-src
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $head = (git -C runner-src rev-parse HEAD).Trim()
+          $parent = (git -C runner-src rev-parse 'HEAD^').Trim()
+          Write-Host "post HEAD: $head"
+          Write-Host "pre parent: $parent"
+          if ($head -ne '526d844b5980f8013fde4fe1ea36f167e8c05c36') { throw "Unexpected post HEAD $head" }
+          if ($parent -ne 'd93af84b657fd2d099534c8db454b890c401a1df') { throw "Unexpected pre parent $parent" }
+
+      - name: Set up Go (module cache)
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: runner-src/go.mod
+          cache-dependency-path: runner-src/go.sum
+
+      - name: Fetch repro scripts (pinned)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force repro | Out-Null
+          $base = 'https://gitlab.com/spbolton/gitlab-runner-windows-ci/-/raw/fa4130d10efc64527f1bf4b39502b18401624845/repro'
+          foreach ($f in 'full-executor.ps1','full-executor-entry.ps1','40234.ps1') {
+            Invoke-WebRequest -Uri "$base/$f" -OutFile "repro/$f"
+            Write-Host "$f $((Get-FileHash "repro/$f" -Algorithm SHA256).Hash)"
+          }
+
+      - name: Verify Git Bash and toolchain
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $gitBin = 'C:\Program Files\Git\bin'
+          if (-not (Test-Path "$gitBin\bash.exe")) { throw "Git Bash not found at $gitBin\bash.exe" }
+          Add-Content -Path $env:GITHUB_PATH -Value $gitBin
+          $env:PATH = "$gitBin;$env:PATH"
+          bash --version
+          go version
+          pwsh --version
+          Write-Host "FF_USE_WINDOWS_JOB_OBJECT=$env:FF_USE_WINDOWS_JOB_OBJECT"
+
+      - name: Run full-executor proof
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          & pwsh -NoProfile -File repro/full-executor.ps1 2>&1 | Tee-Object -FilePath full-executor.log
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host ("full-executor elapsed: {0:n1}s exit: {1}" -f $sw.Elapsed.TotalSeconds, $code)
+          exit $code
+
+      - name: Summarise verdicts
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          if (Test-Path full-executor.log) {
+            '## Full-executor proof' | Add-Content $env:GITHUB_STEP_SUMMARY
+            '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+            Select-String -Path full-executor.log -Pattern 'RESULT|VERDICT|elapsed' | ForEach-Object { $_.Line } | Add-Content $env:GITHUB_STEP_SUMMARY
+            '```' | Add-Content $env:GITHUB_STEP_SUMMARY
+          }
