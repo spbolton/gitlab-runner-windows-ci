@@ -33,9 +33,7 @@ func runWaitDelayScript(t *testing.T, script string, terminate bool) int {
 	t.Helper()
 
 	var stdout bytes.Buffer
-	cmd := NewOSCmd(CommandOptions{
-		Command:   "sh",
-		Args:      []string{"-c", script},
+	cmd := NewOSCmd("sh", []string{"-c", script}, CommandOptions{
 		Stdout:    &stdout,
 		WaitDelay: 200 * time.Millisecond,
 	})
