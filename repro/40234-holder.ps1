@@ -562,7 +562,9 @@ $genericCases = @(
 
 $pingCases = @(
     @{ name = 'p-start-b-ping-nul'; lines = @('cmd //c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done') },
-    @{ name = 'p-start-ping'; lines = @('cmd //c start "" ping -n 60 127.0.0.1', 'echo done') }
+    @{ name = 'p-start-ping'; lines = @('cmd //c start "" ping -n 60 127.0.0.1', 'echo done') },
+    # Failing script: the warning must still appear and the job fail with 3.
+    @{ name = 'p-start-b-ping-exit3'; lines = @('cmd //c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done'); tail = @('exit 3') }
 )
 
 $infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'conhost.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'gitlab-runner.exe', 'taskhostw.exe', 'sppsvc.exe', 'TiWorker.exe', 'TrustedInstaller.exe', 'WerFault.exe', 'msiexec.exe', 'Runner.Worker.exe', 'Runner.Listener.exe', 'node.exe', 'firefox.exe', 'crashhelper.exe', 'default-browser-agent.exe', 'MoUsoCoreWorker.exe', 'msedge.exe', 'CompatTelRunner.exe', 'WmiApSrv.exe', 'SearchProtocolHost.exe', 'SearchFilterHost.exe', 'backgroundTaskHost.exe', 'RuntimeBroker.exe')
@@ -626,6 +628,7 @@ function RunCase([string] $variant, $def) {
     if ($def.extra) { $scriptItems += $def.extra }
     $scriptStart = Get-Date
     $scriptItems += 'echo "PARENT_EXITING"'
+    if ($def.tail) { $scriptItems += $def.tail }
     $job = @{
         id = $id; token = "mock-job-$id"; allow_git_fetch = $true
         job_info = @{ name = 'Smoke Test Windows Installer'; stage = 'build_installer'; project_id = 1; project_name = 'myapp' }
@@ -686,7 +689,7 @@ function RunCase([string] $variant, $def) {
     $left | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
     if (Test-Path $traceFile) {
-        (Get-Content $traceFile -Raw) -split "`n" | Where-Object { $_ -match '===|before_script:|Installer did not|SUCCESS:|ERROR|WARNING|Job succeeded|Job failed|PARENT_EXITING|Fetching|Checking out' } | Select-Object -First 30 | ForEach-Object { Log ("  trace: " + ($_ -replace '\x1b\[[0-9;]*[mK]', '').Trim()) }
+        (Get-Content $traceFile -Raw) -split "`n" | Where-Object { $_ -match 'background process kept|===|before_script:|Installer did not|SUCCESS:|ERROR|WARNING|Job succeeded|Job failed|PARENT_EXITING|Fetching|Checking out' } | Select-Object -First 30 | ForEach-Object { Log ("  trace: " + ($_ -replace '\x1b\[[0-9;]*[mK]', '').Trim()) }
     }
     if (Test-Path "$probeDir\probe.log") { Get-Content "$probeDir\probe.log" | ForEach-Object { Log "  $_" } }
     $stateText = ''; $exitCode = ''

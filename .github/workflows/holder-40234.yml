@@ -11,6 +11,12 @@ on:
       mode:
         description: full (installer cases, pre and post), jobprobe (job membership, pre only) generic (installer-free cases x5, pre, post and post without breakaway) or ping (built-in commands only, x3, pre and post)
         default: full
+      post_source:
+        description: where to clone the post branch from (gitlab community fork, or this GitHub repo)
+        default: gitlab
+      post_sha:
+        description: expected prefix of the post branch HEAD
+        default: f1db2f33
 
 permissions:
   contents: read
@@ -41,11 +47,12 @@ jobs:
       - name: Clone runner
         shell: pwsh
         run: |
-          git clone --branch 40234-shell-executor-wait-delay https://gitlab.com/gitlab-community/gitlab-org/gitlab-runner.git runner-src --shallow-since=2026-12-10
+          $src = if ('${{ inputs.post_source }}' -eq 'github') { 'https://github.com/spbolton/gitlab-runner-windows-ci.git' } else { 'https://gitlab.com/gitlab-community/gitlab-org/gitlab-runner.git' }
+          git clone --branch 40234-shell-executor-wait-delay $src runner-src --shallow-since=2026-12-10
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $post = (git -C runner-src rev-parse HEAD).Trim()
           Write-Host "post HEAD: $post"
-          if (-not $post.StartsWith('f1db2f33')) { throw "Unexpected post HEAD $post" }
+          if (-not $post.StartsWith('${{ inputs.post_sha }}')) { throw "Unexpected post HEAD $post" }
           git -C runner-src cat-file -e a792f0a3c
           if ($LASTEXITCODE -ne 0) { throw 'pre commit a792f0a3c not in clone' }
 
