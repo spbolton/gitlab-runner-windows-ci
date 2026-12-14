@@ -571,6 +571,9 @@ $pwshPingCases = @(
     # #3121: the original report, a PowerShell job leaving ping running.
     @{ name = 'w-start-process-nonewwindow'; lines = @('Start-Process -NoNewWindow -FilePath ping.exe -ArgumentList "-n 60 127.0.0.1"', 'echo done') },
     @{ name = 'w-cmd-start-b-nul'; lines = @('cmd /c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done') },
+    # A PowerShell job that calls Git for Windows bash.exe (msys2-runtime),
+    # which then starts a native program.
+    @{ name = 'w-gitbash-cmd-start-b'; lines = @('& "C:\Program Files\Git\bin\bash.exe" -c ''cmd //c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"''', 'echo done') },
     # Control: a new window gets no inherited output handles.
     @{ name = 'w-start-process-window'; lines = @('Start-Process -FilePath ping.exe -ArgumentList "-n 60 127.0.0.1"', 'echo done') }
 )
