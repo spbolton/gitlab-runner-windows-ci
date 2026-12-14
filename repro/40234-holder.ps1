@@ -32,7 +32,9 @@ param(
     # JOB_OBJECT_LIMIT_BREAKAWAY_OK (-NoBreakExe).
     [switch] $Generic,
     [string] $NoBreakExe,
-    [int] $Repeat = 5
+    [int] $Repeat = 5,
+    # Built-in-commands-only reproduction (ping), pre and post.
+    [switch] $Ping
 )
 $ErrorActionPreference = 'Continue'
 $diagAfter = 20
@@ -558,6 +560,11 @@ $genericCases = @(
     @{ name = 'g-msys-sleep-bg'; lines = @('sleep 60 &') }
 )
 
+$pingCases = @(
+    @{ name = 'p-start-b-ping-nul'; lines = @('cmd //c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done') },
+    @{ name = 'p-start-ping'; lines = @('cmd //c start "" ping -n 60 127.0.0.1', 'echo done') }
+)
+
 $infraNames = @('WmiPrvSE.exe', 'handle64.exe', 'handle.exe', 'conhost.exe', 'svchost.exe', 'mockapi.exe', 'dllhost.exe', 'smartscreen.exe', 'MpCmdRun.exe', 'gitlab-runner.exe', 'taskhostw.exe', 'sppsvc.exe', 'TiWorker.exe', 'TrustedInstaller.exe', 'WerFault.exe', 'msiexec.exe', 'Runner.Worker.exe', 'Runner.Listener.exe', 'node.exe', 'firefox.exe', 'crashhelper.exe', 'default-browser-agent.exe', 'MoUsoCoreWorker.exe', 'msedge.exe', 'CompatTelRunner.exe', 'WmiApSrv.exe', 'SearchProtocolHost.exe', 'SearchFilterHost.exe', 'backgroundTaskHost.exe', 'RuntimeBroker.exe')
 
 function Candidates($since) {
@@ -695,6 +702,10 @@ $reps = 1
 if ($JobProbe) {
     $cases = @($cases | Where-Object { @('minimal-plain', 'minimal-nsis-exec', 'minimal-nsis-nsexec-helper', 'earlier-cmd-start') -contains $_.name })
     $variants = @($variants[0])
+}
+if ($Ping) {
+    $cases = $pingCases
+    $reps = $Repeat
 }
 if ($Generic) {
     $cases = $genericCases

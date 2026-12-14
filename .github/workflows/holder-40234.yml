@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: full (installer cases, pre and post), jobprobe (job membership, pre only) or generic (installer-free cases x5, pre, post and post without breakaway)
+        description: full (installer cases, pre and post), jobprobe (job membership, pre only) generic (installer-free cases x5, pre, post and post without breakaway) or ping (built-in commands only, x3, pre and post)
         default: full
 
 permissions:
@@ -96,7 +96,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 120
         run: |
-          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) @(if ('${{ inputs.mode }}' -eq 'generic') { '-Generic'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) 2>&1 | Tee-Object -FilePath holder.log
+          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) @(if ('${{ inputs.mode }}' -eq 'ping') { '-Ping'; '-Repeat'; '3' }) @(if ('${{ inputs.mode }}' -eq 'generic') { '-Generic'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) 2>&1 | Tee-Object -FilePath holder.log
           exit $LASTEXITCODE
 
       - name: Summary
