@@ -34,8 +34,15 @@ param(
     [string] $NoBreakExe,
     [int] $Repeat = 5,
     # Built-in-commands-only reproduction (ping), pre and post.
-    [switch] $Ping
+    [switch] $Ping,
+    # The same with the PowerShell (pwsh) shell, including the #3121 case
+    # (Start-Process -NoNewWindow ping), on pre, post and post without
+    # JOB_OBJECT_LIMIT_BREAKAWAY_OK when -NoBreakExe is given.
+    [switch] $PwshPing
 )
+$shellName = if ($PwshPing) { 'pwsh' } else { 'bash' }
+$buildsDir = if ($PwshPing) { 'C:/gitlab-runner/builds' } else { '/c/gitlab-runner/builds' }
+$probeCmd = if ($PwshPing) { '& C:\holder-probe\probe.exe' } else { '/c/holder-probe/probe.exe' }
 $ErrorActionPreference = 'Continue'
 $diagAfter = 20
 $port = 18234
@@ -436,8 +443,8 @@ listen_address = "127.0.0.1:9252"
   id = 6
   token = "glrt-mock-40234"
   executor = "shell"
-  builds_dir = "/c/gitlab-runner/builds"
-  shell = "bash"
+  builds_dir = "$buildsDir"
+  shell = "$shellName"
   environment = [
     "FF_GIT_URLS_WITHOUT_TOKENS=1",
   ]
@@ -560,6 +567,13 @@ $genericCases = @(
     @{ name = 'g-msys-sleep-bg'; lines = @('sleep 60 &') }
 )
 
+$pwshPingCases = @(
+    # #3121: the original report, a PowerShell job leaving ping running.
+    @{ name = 'w-start-process-nonewwindow'; lines = @('Start-Process -NoNewWindow -FilePath ping.exe -ArgumentList "-n 60 127.0.0.1"', 'echo done') },
+    @{ name = 'w-cmd-start-b-nul'; lines = @('cmd /c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done') },
+    # Control: a new window gets no inherited output handles.
+    @{ name = 'w-start-process-window'; lines = @('Start-Process -FilePath ping.exe -ArgumentList "-n 60 127.0.0.1"', 'echo done') }
+)
 $pingCases = @(
     @{ name = 'p-start-b-ping-nul'; lines = @('cmd //c "start /b ping -n 60 127.0.0.1 >NUL 2>&1"', 'echo done') },
     @{ name = 'p-start-ping'; lines = @('cmd //c start "" ping -n 60 127.0.0.1', 'echo done') },
@@ -617,7 +631,7 @@ function RunCase([string] $variant, $def) {
     $id = 4023500 + $script:jobSeq
     $case = $def.name
     if ($def.lines) {
-        $scriptItems = @('/c/holder-probe/probe.exe bash-script-start') + $def.lines
+        $scriptItems = @("$probeCmd bash-script-start") + $def.lines
     } else {
         $setup = $setupTemplate.Replace('@INSTALLER@', $installers[$def.installer]).Trim()
         $scriptItems = @($setup)
@@ -709,6 +723,11 @@ if ($JobProbe) {
 if ($Ping) {
     $cases = $pingCases
     $reps = $Repeat
+}
+if ($PwshPing) {
+    $cases = $pwshPingCases
+    $reps = $Repeat
+    if ($NoBreakExe) { $variants += @{ name = 'post-nobreakaway'; exe = $NoBreakExe } }
 }
 if ($Generic) {
     $cases = $genericCases
