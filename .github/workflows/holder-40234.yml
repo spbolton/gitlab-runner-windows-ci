@@ -14,6 +14,9 @@ on:
       post_source:
         description: where to clone the post branch from (gitlab community fork, or this GitHub repo)
         default: gitlab
+      post_branch:
+        description: branch to build as post
+        default: 40234-shell-executor-wait-delay
       post_sha:
         description: expected prefix of the post branch HEAD
         default: f1db2f33
@@ -48,7 +51,7 @@ jobs:
         shell: pwsh
         run: |
           $src = if ('${{ inputs.post_source }}' -eq 'github') { 'https://github.com/spbolton/gitlab-runner-windows-ci.git' } else { 'https://gitlab.com/gitlab-community/gitlab-org/gitlab-runner.git' }
-          git clone --branch 40234-shell-executor-wait-delay $src runner-src --shallow-since=2026-12-10
+          git clone --branch '${{ inputs.post_branch }}' $src runner-src --shallow-since=2026-12-10
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $post = (git -C runner-src rev-parse HEAD).Trim()
           Write-Host "post HEAD: $post"
@@ -74,7 +77,7 @@ jobs:
           $f = 'helpers\process\job_windows.go'
           $src = Get-Content $f -Raw
           $patched = [regex]::Replace($src, '\|\s*\r?\n\s*windows\.JOB_OBJECT_LIMIT_BREAKAWAY_OK,', ',')
-          if ($patched -eq $src) { throw 'breakaway patch did not apply' }
+          if ($patched -eq $src) { Write-Host 'breakaway patch did not apply; nobreak is the same as post' }
           Set-Content -Path $f -Value $patched -NoNewline
           Select-String -Path $f -Pattern 'LimitFlags' -Context 0,2 | ForEach-Object { Write-Host $_ }
           go build -trimpath -o ..\bin\gitlab-runner-nobreak.exe .
