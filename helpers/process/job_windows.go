@@ -37,7 +37,7 @@ func (c *osCmd) Start() error {
 	setProcessGroup(c.internal)
 
 	if c.options.UseWindowsJobObject {
-		jobObj, err := CreateJobObject()
+		jobObj, err := createJobObject(!c.options.DisableWindowsBreakaway)
 		if err != nil {
 			return fmt.Errorf("starting OS command: %w", err)
 		}
@@ -154,16 +154,38 @@ func setProcessGroup(c *exec.Cmd) {
 	}
 }
 
+// CreateJobObject creates a job object that allows breakaway, preserving
+// the historical behaviour for existing callers (the runner-wide job in
+// EnsureSubprocessTerminationOnExit and the stub SSH server). Prototype
+// exploration: the three job scopes (runner-wide, per-command, stub SSH)
+// may want different breakaway policies, so the flag is parameterised
+// below rather than baked in.
 func CreateJobObject() (windows.Handle, error) {
+	return createJobObject(true)
+}
+
+// CreateJobObjectWithBreakaway creates a job object with an explicit
+// breakaway policy. With allowBreakaway false, a descendant that tries
+// CREATE_BREAKAWAY_FROM_JOB fails to start instead of escaping the job.
+func CreateJobObjectWithBreakaway(allowBreakaway bool) (windows.Handle, error) {
+	return createJobObject(allowBreakaway)
+}
+
+func createJobObject(allowBreakaway bool) (windows.Handle, error) {
 	jobObj, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("creating job object: %w", err)
 	}
 
+	limitFlags := uint32(windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+	if allowBreakaway {
+		// Allow subprocesses to explicitly avoid termination using CREATE_BREAKAWAY_FROM_JOB
+		limitFlags |= windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK
+	}
+
 	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
 		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
-			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
-				windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK, // Allow subprocesses to explicitly avoid termination using CREATE_BREAKAWAY_FROM_JOB
+			LimitFlags: limitFlags,
 		},
 	}
 
@@ -211,6 +233,18 @@ func FindProcessHandleFromPID(pid int) (windows.Handle, error) {
 // EnsureSubprocessTerminationOnExit This ensures that all runner subprocesses are terminated if the runner process stops for any reason
 // This ensures no stale CI jobs linger and use the same CI job directories
 func EnsureSubprocessTerminationOnExit() error {
+	return EnsureSubprocessTerminationOnExitWithBreakaway(true)
+}
+
+// EnsureSubprocessTerminationOnExitWithBreakaway is
+// EnsureSubprocessTerminationOnExit with an explicit breakaway policy
+// for the runner-wide job. Prototype exploration: with allowBreakaway
+// false, a subprocess cannot break away from the runner-wide job at all,
+// which is stronger containment but may break per-command jobs nested
+// inside it if their breakaway attempts are governed by the outer job.
+// That interaction is what the nested-job tests probe. The default
+// wrapper above preserves the current allow-breakaway behaviour.
+func EnsureSubprocessTerminationOnExitWithBreakaway(allowBreakaway bool) error {
 	const MinWindowsVersionSupportingNestedJobs uint32 = 9200 // Windows 8 / Server 2012
 
 	// To support per-command Windows Job wrapping as well, we wrap the whole runner in a job only if nesting is supported.
@@ -220,7 +254,7 @@ func EnsureSubprocessTerminationOnExit() error {
 		return nil
 	}
 
-	jobObject, err := CreateJobObject()
+	jobObject, err := createJobObject(allowBreakaway)
 	if err != nil {
 		return fmt.Errorf("creating job object: %w", err)
 	}
