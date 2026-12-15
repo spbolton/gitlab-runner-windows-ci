@@ -38,7 +38,12 @@ param(
     # The same with the PowerShell (pwsh) shell, including the #3121 case
     # (Start-Process -NoNewWindow ping), on pre, post and post without
     # JOB_OBJECT_LIMIT_BREAKAWAY_OK when -NoBreakExe is given.
-    [switch] $PwshPing
+    [switch] $PwshPing,
+    # builds_dir check for the bash shell: main with builds_dir unset,
+    # Windows-style and msys-style, and -OldExe (a release before !5958)
+    # with builds_dir unset.
+    [switch] $BuildsDirCheck,
+    [string] $OldExe
 )
 $shellName = if ($PwshPing) { 'pwsh' } else { 'bash' }
 $buildsDir = if ($PwshPing) { 'C:/gitlab-runner/builds' } else { '/c/gitlab-runner/builds' }
@@ -428,6 +433,8 @@ $null = $mock.Handle
 Log "mock pid=$($mock.Id)"
 
 # --- runner via scheduled task, as the reporter runs it -------------------
+$buildsLine = "  builds_dir = `"$buildsDir`""
+function WriteConfig {
 Set-Content -Path "$runnerDir\config.toml" -Encoding ascii -Value @"
 concurrent = 3
 check_interval = 0
@@ -443,7 +450,7 @@ listen_address = "127.0.0.1:9252"
   id = 6
   token = "glrt-mock-40234"
   executor = "shell"
-  builds_dir = "$buildsDir"
+$buildsLine
   shell = "$shellName"
   environment = [
     "FF_GIT_URLS_WITHOUT_TOKENS=1",
@@ -452,6 +459,8 @@ listen_address = "127.0.0.1:9252"
     FF_USE_WINDOWS_JOB_OBJECT = true
     FF_USE_WINDOWS_LEGACY_PROCESS_STRATEGY = false
 "@
+}
+WriteConfig
 $pwshExe = (Get-Command pwsh.exe).Source
 $taskArgs = "-ExecutionPolicy Bypass -NoProfile -WindowStyle Hidden -Command `"Set-Location -Path '$runnerDir'; & '$runnerDir\gitlab-runner.exe' run --config '$runnerDir\config.toml'`""
 Log "TASK action: $pwshExe $taskArgs"
@@ -727,6 +736,16 @@ if ($Ping) {
     $cases = $pingCases
     $reps = $Repeat
 }
+if ($BuildsDirCheck) {
+    $cases = @(@{ name = 'b-echo'; lines = @('echo "pwd=$PWD"', 'echo done') })
+    $reps = $Repeat
+    $variants = @(
+        @{ name = 'main-unset'; exe = $PreExe; builds = '' },
+        @{ name = 'main-windows'; exe = $PreExe; builds = '  builds_dir = "C:/gitlab-runner/builds"' },
+        @{ name = 'main-msys'; exe = $PreExe; builds = '  builds_dir = "/c/gitlab-runner/builds"' }
+    )
+    if ($OldExe) { $variants += @{ name = 'v18.6.0-unset'; exe = $OldExe; builds = '' } }
+}
 if ($PwshPing) {
     $cases = $pwshPingCases
     $reps = $Repeat
@@ -740,6 +759,7 @@ if ($Generic) {
 $results = @()
 foreach ($v in $variants) {
     $script:currentExe = $v.exe
+    if ($v.ContainsKey('builds')) { $script:buildsLine = $v.builds; WriteConfig; Log "CONFIG variant=$($v.name) builds_line=[$($v.builds)]" }
     if (-not (StartRunner $v.exe $v.name)) { continue }
     foreach ($def in $cases) {
         for ($i = 1; $i -le $reps; $i++) { $results += RunCase $v.name $def }

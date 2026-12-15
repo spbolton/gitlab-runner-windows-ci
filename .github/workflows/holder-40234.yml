@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: full (installer cases, pre and post), jobprobe (job membership, pre only) generic (installer-free cases x5, pre, post and post without breakaway) ping (built-in commands only, x3, pre and post) or pwshping (the same with the pwsh shell, including the #3121 case, pre, post and post without breakaway)
+        description: full (installer cases, pre and post), jobprobe (job membership, pre only) generic (installer-free cases x5, pre, post and post without breakaway) ping (built-in commands only, x3, pre and post) buildsdir (bash shell, builds_dir unset/Windows/msys on main and v18.6.0), or pwshping (the same with the pwsh shell, including the #3121 case, pre, post and post without breakaway)
         default: full
       post_source:
         description: where to clone the post branch from (gitlab community fork, or this GitHub repo)
@@ -85,6 +85,11 @@ jobs:
           git checkout -- $f
           git checkout --detach a792f0a3c
           go build -trimpath -o ..\bin\gitlab-runner-pre.exe .
+          if ('${{ inputs.mode }}' -eq 'buildsdir') {
+            Invoke-WebRequest -UseBasicParsing -OutFile ..\bin\gitlab-runner-v18.6.0.exe https://gitlab-runner-downloads.s3.amazonaws.com/v18.6.0/binaries/gitlab-runner-windows-amd64.exe
+            Write-Host "v18.6.0: $((Get-FileHash ..\bin\gitlab-runner-v18.6.0.exe).Hash)"
+            & ..\bin\gitlab-runner-v18.6.0.exe --version | Select-Object -First 2
+          }
           if ($LASTEXITCODE -ne 0) { throw 'pre build failed' }
           Pop-Location
           Get-ChildItem bin | ForEach-Object { Write-Host "$($_.Name) $($_.Length)" }
@@ -106,7 +111,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 120
         run: |
-          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) @(if ('${{ inputs.mode }}' -eq 'ping') { '-Ping'; '-Repeat'; '3' }) @(if ('${{ inputs.mode }}' -eq 'pwshping') { '-PwshPing'; '-Repeat'; '3'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) @(if ('${{ inputs.mode }}' -eq 'generic') { '-Generic'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) 2>&1 | Tee-Object -FilePath holder.log
+          & pwsh -NoProfile -File repro/40234-holder.ps1 -PreExe "$PWD\bin\gitlab-runner-pre.exe" -PostExe "$PWD\bin\gitlab-runner-post.exe" -Work "$PWD\holder-work" -Nsis "$env:MAKENSIS" @(if ('${{ inputs.mode }}' -eq 'jobprobe') { '-JobProbe' }) @(if ('${{ inputs.mode }}' -eq 'ping') { '-Ping'; '-Repeat'; '3' }) @(if ('${{ inputs.mode }}' -eq 'buildsdir') { '-BuildsDirCheck'; '-Repeat'; '2'; '-OldExe'; "$PWD\bin\gitlab-runner-v18.6.0.exe" }) @(if ('${{ inputs.mode }}' -eq 'pwshping') { '-PwshPing'; '-Repeat'; '3'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) @(if ('${{ inputs.mode }}' -eq 'generic') { '-Generic'; '-NoBreakExe'; "$PWD\bin\gitlab-runner-nobreak.exe" }) 2>&1 | Tee-Object -FilePath holder.log
           exit $LASTEXITCODE
 
       - name: Summary
