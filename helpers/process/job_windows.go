@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -20,6 +21,16 @@ type osCmd struct {
 	// to ensure the job object is only closed one.
 	jobObject windows.Handle
 	once      sync.Once
+
+	// output is set when WaitDelay is used. It owns the stdout and stderr
+	// pipes so that Wait can tell when the delay expired, which
+	// exec.ErrWaitDelay alone does not report when the process exited
+	// with a non-zero status.
+	output *outputPipes
+
+	// terminating is set by KillAndWait, after which Wait no longer applies
+	// WaitDelay, so descendants keep the configured graceful kill timeout.
+	terminating atomic.Bool
 }
 
 func (c *osCmd) Start() error {
@@ -33,7 +44,19 @@ func (c *osCmd) Start() error {
 		c.jobObject = jobObj
 	}
 
+	if c.options.WaitDelay > 0 {
+		output, err := newOutputPipes(c.internal)
+		if err != nil {
+			c.closeJobObject()
+			return fmt.Errorf("starting OS command: %w", err)
+		}
+		c.output = output
+	}
+
 	err := c.internal.Start()
+	if c.output != nil {
+		c.output.started(err == nil)
+	}
 	if err != nil {
 		return fmt.Errorf("starting OS command: %w", err)
 	}
@@ -47,10 +70,31 @@ func (c *osCmd) Start() error {
 	return nil
 }
 
+// Wait waits for the process to exit and for its output to be copied.
+//
+// When WaitDelay is set and the output pipes are still held WaitDelay after
+// the process exited, Wait stops copying and returns. The returned error
+// then matches exec.ErrWaitDelay, joined with the *exec.ExitError for a
+// non-zero exit. The processes holding the output can no longer write to
+// it. They keep running unless the command uses a job object: Wait closes
+// it after every wait, as before, which ends the processes still in it.
+// Once KillAndWait has started to terminate the
+// command, Wait waits as it would without WaitDelay, so descendants keep
+// the configured graceful kill timeout.
 func (c *osCmd) Wait() error {
 	err := c.internal.Wait()
+
+	if c.output != nil {
+		expired, copyErr := c.output.wait(c.options.WaitDelay, c.terminating.Load)
+		err = waitDelayResult(expired, err, copyErr)
+	}
+
 	c.closeJobObject()
 	return err
+}
+
+func (c *osCmd) terminationStarted() {
+	c.terminating.Store(true)
 }
 
 func (c *osCmd) Process() *os.Process {
