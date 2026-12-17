@@ -8,13 +8,35 @@ import (
 	"time"
 )
 
-// waitDelayResult combines the result of exec.Cmd.Wait with whether
-// outputPipes.wait gave up on the output. When it did, the result matches
+// drainTimeout bounds the wait for the output pipes to reach EOF after the
+// delay expired and the processes Wait can reach have been ended. EOF is then
+// immediate unless a process that is still running holds a write end, which
+// is how Wait detects such a process. Same value as step-runner's
+// gracefulexitcmd.
+const drainTimeout = 2 * time.Second
+
+// ErrOutputStillHeld is joined to the error Wait returns when the output
+// pipes were still held open after the delay expired, the processes Wait can
+// reach were ended, and the drain timeout passed. A process that holds them
+// is then still running, and may still hold files open.
+var ErrOutputStillHeld = errors.New("a process that could not be ended still holds the output open")
+
+// waitDelayResult combines the result of exec.Cmd.Wait with the outcome of
+// outputPipes.wait. When the delay expired, the result matches
 // exec.ErrWaitDelay whatever the exit status, joined with the
 // *exec.ExitError for a non-zero or signal exit, so callers can tell that
 // output was cut short. exec.Cmd alone reports ErrWaitDelay only after a
-// successful exit.
-func waitDelayResult(expired bool, err, copyErr error) error {
+// successful exit. When the output was still held after the drain, the
+// result also matches ErrOutputStillHeld.
+func waitDelayResult(expired, held bool, err, copyErr error) error {
+	result := expiryResult(expired, err, copyErr)
+	if expired && held {
+		return errors.Join(result, ErrOutputStillHeld)
+	}
+	return result
+}
+
+func expiryResult(expired bool, err, copyErr error) error {
 	switch {
 	case !expired && err == nil:
 		return copyErr
@@ -36,34 +58,48 @@ type terminationNotifier interface {
 }
 
 // wait waits up to delay for the copies to finish after the process has
-// exited. If they have not, it abandons them, so that a descendant still
-// holding the pipes cannot keep Wait blocked. It reports whether the delay
-// expired, and the copy error.
+// exited. If they have not, it calls stop to end the processes still holding
+// the pipes, waits up to drainTimeout for the rest of the output, then
+// abandons the copies. It reports whether the delay expired, whether the
+// pipes were still held after the drain, and the copy error.
 //
 // If terminating reports true when the delay expires, the command is being
 // cancelled and its descendants are shutting down within the graceful kill
-// timeout, so wait does not abandon the copies and waits for them as it
-// would without a delay: until every process holding the pipes has closed
-// them. KillAndWait's force kill ends the processes it can reach, but not
-// one outside the command's process group or job object.
-func (p *outputPipes) wait(delay time.Duration, terminating func() bool) (expired bool, copyErr error) {
+// timeout, so wait does not stop them and waits for the copies as it would
+// without a delay: until every process holding the pipes has closed them.
+// KillAndWait's force kill ends the processes it can reach, but not one
+// outside the command's process group or job object.
+func (p *outputPipes) wait(delay time.Duration, terminating func() bool, stop func()) (expired, held bool, copyErr error) {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 
 	select {
 	case <-p.done:
-		return false, p.copyErr
+		return false, false, p.copyErr
 	case <-timer.C:
 	}
 
 	if terminating != nil && terminating() {
 		<-p.done
-		return false, p.copyErr
+		return false, false, p.copyErr
+	}
+
+	if stop != nil {
+		stop()
+	}
+
+	drainTimer := time.NewTimer(drainTimeout)
+	defer drainTimer.Stop()
+
+	select {
+	case <-p.done:
+		return true, false, p.copyErr
+	case <-drainTimer.C:
 	}
 
 	p.closeReaders()
 	<-p.done
-	return true, p.copyErr
+	return true, true, p.copyErr
 }
 
 // outputPipes replaces a command's non-file Stdout and Stderr writers with
@@ -135,7 +171,7 @@ func (p *outputPipes) pipe(w io.Writer) (*os.File, error) {
 		// on a full pipe.
 		_ = pr.Close()
 		if errors.Is(err, os.ErrClosed) {
-			// wait abandoned the copy after the delay.
+			// closeReaders abandoned the copy after the drain timeout.
 			return nil
 		}
 		return err

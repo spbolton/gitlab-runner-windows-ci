@@ -15,11 +15,11 @@ func TestWaitDelayResult(t *testing.T) {
 	copyErr := errors.New("copy failed")
 
 	tests := map[string]struct {
-		expired      bool
-		err, copyErr error
-		wantNil      bool
-		wantIs       []error
-		wantNotIs    []error
+		expired, held bool
+		err, copyErr  error
+		wantNil       bool
+		wantIs        []error
+		wantNotIs     []error
 	}{
 		"not expired, success": {
 			wantNil: true,
@@ -27,7 +27,7 @@ func TestWaitDelayResult(t *testing.T) {
 		"not expired, copy error": {
 			copyErr:   copyErr,
 			wantIs:    []error{copyErr},
-			wantNotIs: []error{exec.ErrWaitDelay},
+			wantNotIs: []error{exec.ErrWaitDelay, ErrOutputStillHeld},
 		},
 		"not expired, exit error wins over copy error": {
 			err:       exitErr,
@@ -36,19 +36,32 @@ func TestWaitDelayResult(t *testing.T) {
 			wantNotIs: []error{copyErr, exec.ErrWaitDelay},
 		},
 		"expired after exit 0": {
-			expired: true,
-			wantIs:  []error{exec.ErrWaitDelay},
+			expired:   true,
+			wantIs:    []error{exec.ErrWaitDelay},
+			wantNotIs: []error{ErrOutputStillHeld},
 		},
 		"expired after non-zero exit": {
+			expired:   true,
+			err:       exitErr,
+			wantIs:    []error{exitErr, exec.ErrWaitDelay},
+			wantNotIs: []error{ErrOutputStillHeld},
+		},
+		"expired, output still held": {
 			expired: true,
+			held:    true,
 			err:     exitErr,
-			wantIs:  []error{exitErr, exec.ErrWaitDelay},
+			wantIs:  []error{exitErr, exec.ErrWaitDelay, ErrOutputStillHeld},
+		},
+		"held is ignored when not expired": {
+			held:      true,
+			wantNil:   true,
+			wantNotIs: []error{ErrOutputStillHeld},
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := waitDelayResult(tt.expired, tt.err, tt.copyErr)
+			err := waitDelayResult(tt.expired, tt.held, tt.err, tt.copyErr)
 			if tt.wantNil {
 				assert.NoError(t, err)
 			}
