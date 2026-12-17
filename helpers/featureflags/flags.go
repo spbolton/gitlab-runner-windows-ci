@@ -64,6 +64,7 @@ const (
 	KubernetesHealthCheckInspectImages   string = "FF_KUBERNETES_HEALTH_CHECK_INSPECT_IMAGES"
 	KubernetesAnchorOverwriteAllowed     string = "FF_KUBERNETES_ANCHOR_OVERWRITE_ALLOWED"
 	UseFastzipStableFileOrder            string = "FF_USE_FASTZIP_STABLE_FILE_ORDER"
+	UseLegacyShellOutputWait             string = "FF_USE_LEGACY_SHELL_OUTPUT_WAIT"
 )
 
 type FeatureFlag struct {
@@ -564,6 +565,15 @@ var flags = []FeatureFlag{
 			"The flag also applies to `zip` and `zipzstd` cache archives, but not `tarzstd`. Where the flag has an " +
 			"effect, peak archiver memory can double, and archiving many small files can be slower. Caches don't " +
 			"need a stable order, so for caches the flag only adds these costs.",
+	},
+	{
+		Name:            UseLegacyShellOutputWait,
+		DefaultValue:    false,
+		Deprecated:      false,
+		ToBeRemovedWith: "",
+		Description: "When set to `true`, the shell executor waits for every process that holds the job output " +
+			"open, including background processes that outlive the script. For more information, see " +
+			"[issue 40234](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40234).",
 	},
 }
 
