@@ -572,8 +572,12 @@ var flags = []FeatureFlag{
 		Deprecated:      false,
 		ToBeRemovedWith: "",
 		Description: "When set to `true`, the shell executor waits for every process that holds the job output " +
-			"open, including background processes that outlive the script. For more information, see " +
-			"[issue 40234](https://gitlab.com/gitlab-org/gitlab-runner/-/issues/40234).",
+			"open, including background processes that outlive the script, as it did before. The default " +
+			"(`false`) stops waiting 5 seconds after the script exits, ends the processes it can reach, and " +
+			"logs a warning, so that such a process cannot make the job hang. Which processes it can reach " +
+			"differs between UNIX and Windows. For more information, see [background processes that outlive " +
+			"the script](../executors/shell.md#background-processes-that-outlive-the-script). " +
+			"Use this flag if the default behavior causes issues.",
 	},
 }
 

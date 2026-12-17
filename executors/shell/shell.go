@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/buildlogger"
@@ -69,6 +70,18 @@ func (s *executor) Prepare(options common.ExecutorPrepareOptions) error {
 	return nil
 }
 
+// shellWaitDelay bounds how long Run waits for output after the script
+// exits, when a background process has inherited the output pipes and holds
+// them open. Without a bound the job hangs until it times out. When it
+// expires, the script's process group (Unix) or job object (Windows, when
+// enabled) is ended, as the timeout would have done. Same value as
+// functions/script_legacy gracefulExitDelay.
+const shellWaitDelay = 5 * time.Second
+
+// backgroundProcessesDocsURL explains, for each platform and shell, how to
+// start a background process that does not hold the job output.
+const backgroundProcessesDocsURL = "https://docs.gitlab.com/runner/executors/shell/#background-processes-that-outlive-the-script"
+
 func (s *executor) Run(cmd common.ExecutorCommand) error {
 	s.BuildLogger.Debugln("Using new shell command execution")
 
@@ -84,6 +97,9 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 		Stderr:              stderr,
 		Logger:              common.NewProcessLoggerAdapter(s.BuildLogger),
 		UseWindowsJobObject: s.Build.IsFeatureFlagOn(featureflags.UseWindowsJobObject),
+	}
+	if !s.Build.IsFeatureFlagOn(featureflags.UseLegacyShellOutputWait) {
+		cmdOpts.WaitDelay = shellWaitDelay
 	}
 
 	args := s.BuildShell.Arguments
@@ -108,6 +124,19 @@ func (s *executor) Run(cmd common.ExecutorCommand) error {
 	waitCh := make(chan error, 1)
 	go func() {
 		waitErr := c.Wait()
+		if errors.Is(waitErr, exec.ErrWaitDelay) {
+			s.BuildLogger.Warningln(fmt.Sprintf(
+				"A background process kept the job output open %s after the script exited; stopped waiting for it. "+
+					"Wait for background processes before the script ends, or start them so that they do not "+
+					"inherit the job output. See %s",
+				shellWaitDelay, backgroundProcessesDocsURL))
+			if errors.Is(waitErr, process.ErrOutputStillHeld) {
+				s.BuildLogger.Warningln(
+					"A process started by the job could not be ended and is still running after the job. " +
+						"It may keep files in the build directory open and affect the next job that uses it.")
+			}
+			waitErr = normalizeWaitDelayError(waitErr, c.ProcessState())
+		}
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
 			// ExitCode is normalized for API and allow_failure matching.
@@ -208,5 +237,33 @@ func NewProvider(runnerCommandPath string) common.ExecutorProvider {
 			DefaultShellName: options.Shell.Shell,
 		},
 		stepRunner: stepRunner,
+	}
+}
+
+// normalizeWaitDelayError handles a Wait that stopped waiting for output
+// pipes still held by a background process after the script exited. The
+// script's own exit status decides the result, as in functions/script_legacy
+// normalizeExitError: exit 0 is success. For a non-zero or signal exit the
+// *exec.ExitError alone is returned, for the handling that follows, so the
+// job fails with the same message as it would without the delay; the warning
+// logged by Run already explains the delay.
+func normalizeWaitDelayError(err error, ps *os.ProcessState) error {
+	if ps != nil && ps.ExitCode() == 0 {
+		return nil
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr
+	}
+
+	exitCode := 1
+	if ps != nil {
+		exitCode = common.NormalizeExitCode(ps.ExitCode())
+	}
+	return &common.BuildError{
+		Inner:         err,
+		ExitCode:      exitCode,
+		FailureReason: common.ScriptFailure,
 	}
 }

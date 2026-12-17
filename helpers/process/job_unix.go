@@ -87,6 +87,10 @@ func (c *osCmd) Process() *os.Process {
 	return c.internal.Process
 }
 
+func (c *osCmd) ProcessState() *os.ProcessState {
+	return c.internal.ProcessState
+}
+
 // killProcessGroup sends SIGKILL to the process group created by Start.
 // ESRCH (the group is already empty) is expected and ignored.
 func (c *osCmd) killProcessGroup() {

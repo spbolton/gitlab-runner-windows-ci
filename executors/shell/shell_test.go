@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"gitlab.com/gitlab-org/gitlab-runner/common"
 	"gitlab.com/gitlab-org/gitlab-runner/common/spec"
 	"gitlab.com/gitlab-org/gitlab-runner/executors"
+	"gitlab.com/gitlab-org/gitlab-runner/helpers/featureflags"
 	"gitlab.com/gitlab-org/gitlab-runner/helpers/process"
 	"gitlab.com/gitlab-org/gitlab-runner/shells/shellstest"
 )
@@ -27,12 +29,56 @@ func TestExecutor_Run(t *testing.T) {
 	var testErr = errors.New("test error")
 	var exitErr = &exec.ExitError{}
 
+	exitZeroState := processStateWithExitCode(t, 0)
+	exitThreeState := processStateWithExitCode(t, 3)
+
 	tests := map[string]struct {
 		commanderAssertions     func(*process.MockCommander, chan struct{})
 		processKillerAssertions func(*process.MockKillWaiter, chan struct{})
 		cancelJob               bool
 		expectedErr             error
 	}{
+		"wait delay expired after successful exit": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("ProcessState").Return(exitZeroState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+		},
+		"wait delay expired after non-zero exit": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(errors.Join(&exec.ExitError{ProcessState: exitThreeState}, exec.ErrWaitDelay)).Once()
+				mCmd.On("ProcessState").Return(exitThreeState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+			expectedErr: &common.BuildError{
+				ExitCode:      3,
+				FailureReason: common.ScriptFailure,
+			},
+		},
+		"wait delay expired with output still held": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(errors.Join(exec.ErrWaitDelay, process.ErrOutputStillHeld)).Once()
+				mCmd.On("ProcessState").Return(exitZeroState).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+		},
+		"wait delay expired without process state": {
+			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
+				mCmd.On("Start").Return(nil).Once()
+				mCmd.On("Wait").Return(exec.ErrWaitDelay).Once()
+				mCmd.On("ProcessState").Return(nil).Once()
+			},
+			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
+			expectedErr: &common.BuildError{
+				Inner:         exec.ErrWaitDelay,
+				ExitCode:      1,
+				FailureReason: common.ScriptFailure,
+			},
+		},
 		"canceled job uses new process termination": {
 			commanderAssertions: func(mCmd *process.MockCommander, killCalled chan struct{}) {
 				mCmd.On("Start").Return(nil).Once()
@@ -83,7 +129,7 @@ func TestExecutor_Run(t *testing.T) {
 			},
 			processKillerAssertions: func(_ *process.MockKillWaiter, _ chan struct{}) {},
 			cancelJob:               false,
-			expectedErr:             &common.BuildError{FailureReason: common.ScriptFailure},
+			expectedErr:             &common.BuildError{FailureReason: common.ScriptFailure, ExitCode: -1},
 		},
 	}
 
@@ -124,6 +170,15 @@ func TestExecutor_Run(t *testing.T) {
 
 				err := executor.Run(cmd)
 				assert.ErrorIs(t, err, tt.expectedErr)
+
+				// BuildError.Is compares only FailureReason, so check the
+				// exit code explicitly.
+				var expectedBuildErr *common.BuildError
+				if errors.As(tt.expectedErr, &expectedBuildErr) {
+					var buildErr *common.BuildError
+					require.ErrorAs(t, err, &buildErr)
+					assert.Equal(t, expectedBuildErr.ExitCode, buildErr.ExitCode)
+				}
 			})
 		})
 	}
@@ -195,6 +250,53 @@ func TestExecutor_Run_ExitCodeWiring(t *testing.T) {
 		assert.Equal(t, exitErr, buildErr.Inner,
 			"Inner must be the original error, preserving messages like 'signal: killed'")
 	})
+}
+
+func TestExecutor_Run_WaitDelayFeatureFlag(t *testing.T) {
+	tests := map[string]struct {
+		featureFlags      map[string]bool
+		expectedWaitDelay time.Duration
+	}{
+		"default bounds the wait": {
+			expectedWaitDelay: shellWaitDelay,
+		},
+		"legacy flag waits for every output holder": {
+			featureFlags:      map[string]bool{featureflags.UseLegacyShellOutputWait: true},
+			expectedWaitDelay: 0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, mCmd, cleanup := setupProcessMocks(t)
+			defer cleanup()
+
+			var options process.CommandOptions
+			newCommander = func(_ string, _ []string, o process.CommandOptions) process.Commander {
+				options = o
+				return mCmd
+			}
+
+			mCmd.On("Start").Return(nil).Once()
+			mCmd.On("Wait").Return(nil).Once()
+
+			executor := executor{
+				AbstractExecutor: executors.AbstractExecutor{
+					Build: &common.Build{
+						Job: spec.Job{},
+						Runner: &common.RunnerConfig{
+							RunnerSettings: common.RunnerSettings{FeatureFlags: tt.featureFlags},
+						},
+					},
+					BuildShell: &common.ShellConfiguration{Command: "bash"},
+				},
+			}
+
+			err := executor.Run(common.ExecutorCommand{Script: "echo hello", Context: t.Context()})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedWaitDelay, options.WaitDelay)
+		})
+	}
 }
 
 func TestExitCodeNormalization_WindowsDWORD(t *testing.T) {
@@ -276,4 +378,27 @@ func TestExecutor_Prepare_MakesPathsAbsolute(t *testing.T) {
 			})
 		})
 	}
+}
+
+func processStateWithExitCode(t *testing.T, code int) *os.ProcessState {
+	t.Helper()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcessExitCode$")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("GO_HELPER_EXIT_CODE=%d", code))
+	_ = cmd.Run()
+	require.NotNil(t, cmd.ProcessState)
+	require.Equal(t, code, cmd.ProcessState.ExitCode())
+
+	return cmd.ProcessState
+}
+
+func TestHelperProcessExitCode(t *testing.T) {
+	code := os.Getenv("GO_HELPER_EXIT_CODE")
+	if code == "" {
+		return
+	}
+
+	exitCode, err := strconv.Atoi(code)
+	require.NoError(t, err)
+	os.Exit(exitCode)
 }

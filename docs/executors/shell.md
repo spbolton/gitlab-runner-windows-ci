@@ -110,3 +110,53 @@ child processes, and after 10 minutes sends `SIGKILL`. This allows for
 graceful termination for the process. Windows doesn't have a `SIGTERM`
 equivalent, so the kill signal is sent twice. The second is sent after
 10 minutes.
+
+### Background processes that outlive the script
+
+A background process started by the job script inherits the job's output.
+If it is still running when the script exits, it keeps the output open.
+
+GitLab Runner waits up to 5 seconds after the script exits for this output
+to close. It then stops waiting, logs a warning in the job log, and ends
+the processes it can reach. What it can reach depends on the platform:
+
+| Platform | Ended after 5 seconds | Still running after the job |
+|----------|-----------------------|-----------------------------|
+| Linux, macOS, and other UNIX systems | Every process in the script's process group, including background processes with redirected output. | Processes that left the group, for example with `setsid`. |
+| Windows, [`FF_USE_WINDOWS_JOB_OBJECT`](../configuration/feature-flags.md) enabled | Processes in the job object. | Processes outside the job object, such as native programs started from Git Bash. |
+| Windows, `FF_USE_WINDOWS_JOB_OBJECT` disabled | None. | Every process that the script started. |
+
+If a process that keeps the output open is still running after this, GitLab
+Runner logs a second warning. On Windows, such a process can keep files in
+the build directory open, and the next job that uses the directory can fail
+to clean or check it out.
+
+Output that a process writes after GitLab Runner stops waiting is not in
+the job log. The job result comes from the script's exit status.
+
+To keep a background process from being ended or cut off:
+
+- Wait for it before the script ends.
+- Start it so that it does not inherit the job's output:
+  - In Bash, including Git Bash on Windows, redirect its output, for example
+    `command > command.log 2>&1 &`. On UNIX systems, the process is still
+    ended if another process keeps the output open.
+  - In PowerShell, use `Start-Process` without `-NoNewWindow`, which passes
+    no output handles to the new process.
+  - On Windows, redirecting the output of a program started with the `cmd`
+    `start` command, for example `start /b command > NUL 2>&1`, does not
+    help: the program still inherits the job's output.
+
+On Windows with [`FF_USE_WINDOWS_JOB_OBJECT`](../configuration/feature-flags.md)
+enabled, these steps stop GitLab Runner from cutting the process off, but
+they do not keep it running. When a step's script exits, GitLab Runner
+closes the job object, which ends every process still in it, whatever its
+output. Only processes outside the job object keep running.
+
+To wait for every process that keeps the output open, as earlier versions
+did, enable the [`FF_USE_LEGACY_SHELL_OUTPUT_WAIT`](../configuration/feature-flags.md)
+feature flag. A process that never closes the output then makes the job
+run until it times out.
+
+When a job is canceled or times out, this 5-second limit does not apply.
+Processes get the full graceful termination period described in this section.

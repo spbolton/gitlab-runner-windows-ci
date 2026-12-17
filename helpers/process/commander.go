@@ -11,6 +11,7 @@ type Commander interface {
 	Start() error
 	Wait() error
 	Process() *os.Process
+	ProcessState() *os.ProcessState
 }
 
 type CommandOptions struct {

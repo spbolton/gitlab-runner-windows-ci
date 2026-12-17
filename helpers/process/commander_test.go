@@ -55,6 +55,8 @@ func TestNewOSCmdWaitDelayNonZeroParent(t *testing.T) {
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, 3, exitErr.ExitCode())
+	require.NotNil(t, cmd.ProcessState())
+	assert.Equal(t, 3, cmd.ProcessState().ExitCode())
 	assert.Less(t, time.Since(start), 5*time.Second)
 }
 
